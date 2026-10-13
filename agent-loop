@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+# agent-loop: pick a labelled GitHub issue, have Claude Code work it in an
+# isolated git worktree, re-run verification itself, and open a pull request.
+# Label that PR agent:revise after reviewing it, and the loop addresses your
+# review comments with new commits on the same branch.
+#
+#   agent-loop [--config DIR] init                    create the labels on GitHub
+#   agent-loop [--config DIR] once [--issue N | --pr N] [--local] [--dry-run]
+#                                                     work one task, then exit
+#   agent-loop [--config DIR] run [--local]           poll and work tasks forever
+#   agent-loop [--config DIR] status                  queue, in-flight work, recent runs
+#   agent-loop [--config DIR] logs [RUN]              follow the agent live (latest run by default)
+#
+#   --config DIR  the project's config directory. Defaults to $AGENT_LOOP_CONFIG,
+#                 then to .agent-loop/ in the current git repo
+#   --issue N     work this issue instead of picking one
+#   --pr N        revise this agent PR from its review comments instead of picking
+#   --local       no GitHub writes: no labels, comments, push or PR; keeps the worktree
+#   --dry-run     print the task, branch and prompt that would be used, run nothing
+#
+# Picking order: PRs labelled agent:revise first, because an open review is
+# what blocks a merge, then the oldest issue labelled agent:ready.
+#
+# A config directory holds everything project-specific:
+#   config.sh        sourced settings: REPO=<path to the checkout>, plus any
+#                    of the defaults below
+#   setup.sh         run in each fresh worktree before the agent starts
+#   verify.sh        the gate run after the agent finishes; non-zero hands the task back
+#   instructions.md  extra rules appended to the agent's prompt
+# Run logs go to <config dir>/runs/. Worktrees go next to the repo, never inside it.
+#
+# Exit codes for `once`: 0 PR opened or updated (or local run finished),
+# 1 handed back or failed, 3 nothing to do.
+set -euo pipefail
+
+ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF="$ENGINE_DIR/$(basename "${BASH_SOURCE[0]}")"
+PR_BODY_FILE=".agent-loop-pr.md"
+STAGE_DIR=".agent-loop-staged"
+
+if [ "${1:-}" = --config ]; then AGENT_LOOP_CONFIG=${2:?--config needs a directory}; shift 2; fi
+CONF_DIR=${AGENT_LOOP_CONFIG:-"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agent-loop"}
+[ -d "$CONF_DIR" ] || { echo "agent-loop: no config directory at $CONF_DIR (pass --config DIR)" >&2; exit 2; }
+CONF_DIR=$(cd "$CONF_DIR" && pwd)
+export AGENT_LOOP_CONFIG="$CONF_DIR"   # so `run` hands it to its `once` children
+RUNS_DIR="$CONF_DIR/runs"
+LOCK_DIR="$RUNS_DIR/.lock"
+
+# ---- defaults; override any of these in <config dir>/config.sh ----
+REPO=""                       # path to the checkout; empty = the current git repo
+REMOTE=origin
+BASE_BRANCH=main
+BRANCH_PREFIX=agent/issue-
+LABEL_READY=agent:ready
+LABEL_WORKING=agent:working
+LABEL_PR=agent:pr-open
+LABEL_FAILED=agent:needs-human
+LABEL_AUTOMERGE=agent:auto-merge
+LABEL_REVISE=agent:revise
+# Space-separated GitHub logins. Only their issues are picked up and only their
+# comments and reviews are shown to the agent. Empty means anyone who can apply
+# the label.
+ALLOWED_AUTHORS=""
+MERGE_POLICY=never            # never | label (issue carries LABEL_AUTOMERGE) | always
+MERGE_METHOD=squash           # squash | merge | rebase
+MODEL=""                      # empty = Claude Code's default
+MAX_BUDGET_USD=5
+TASK_TIMEOUT_MIN=45
+VERIFY_TIMEOUT_MIN=30
+TASKS_PER_DAY=10
+POLL_SECONDS=300
+ALLOWED_TOOLS=(Read Grep Glob Edit Write
+  "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
+  "Bash(git add:*)" "Bash(git commit:*)" "Bash(git rm:*)" "Bash(git mv:*)")
+DISALLOWED_TOOLS=("Bash(git push:*)" "Bash(gh:*)" WebFetch WebSearch)
+# Path prefixes the agent may not change; a diff touching one is handed back.
+PROTECTED_PATHS=(.github/ .agent-loop/)
+# Claude Code refuses to let a headless agent edit some files (anything under
+# .claude/, for one), whatever the allow rules say. The agent writes the new
+# version under .agent-loop-staged/<path>, and the harness copies it into place
+# and commits it, but only for paths with one of these prefixes. Any path
+# containing .claude/ is refused, the staged copy included, so the agent writes
+# a leading dot as "dot-": .claude/rules/x.md is staged as dot-claude/rules/x.md.
+STAGED_PATHS=()
+WORKTREE_ROOT=""              # empty = <repo's parent>/.agent-loop-worktrees/<repo name>
+
+if [ -f "$CONF_DIR/config.sh" ]; then . "$CONF_DIR/config.sh"; fi
+
+ROOT=$(git -C "${REPO:-.}" rev-parse --show-toplevel 2>/dev/null) \
+  || { echo "agent-loop: ${REPO:-the current directory} is not a git repo (set REPO in config.sh)" >&2; exit 2; }
+WORKTREE_ROOT=${WORKTREE_ROOT:-"$(dirname "$ROOT")/.agent-loop-worktrees/$(basename "$ROOT")"}
+cd "$ROOT"   # gh works out which GitHub repo it's talking to from the cwd
+
+# ---- helpers ----
+log() { printf '[agent-loop %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+truncate_text() { # $1 = max chars; stdin -> stdout
+  awk -v max="$1" '{ s = s $0 "\n" } END { if (length(s) > max) s = substr(s, 1, max) "\n…(truncated)\n"; printf "%s", s }'
+}
+
+all_labels() {
+  printf '%s\n' "$LABEL_READY" "$LABEL_WORKING" "$LABEL_PR" "$LABEL_FAILED" "$LABEL_AUTOMERGE" "$LABEL_REVISE"
+}
+
+# Labels and comments go through the issues REST API, which treats issues and
+# PRs alike. Removing and adding are separate calls on purpose: a combined
+# `gh issue edit --remove-label A --add-label B` can apply the removal and fail
+# the addition, which strands the task with no label at all.
+LOCAL=0
+uri() { jq -rn --arg s "$1" '$s | @uri'; }
+relabel() { # number, label to remove (or ""), label to add (or "")
+  if [ "$LOCAL" = 1 ]; then log "(local) skipped: relabel #$1 -${2:-} +${3:-}"; return 0; fi
+  if [ -n "$2" ]; then
+    gh api -X DELETE "repos/{owner}/{repo}/issues/$1/labels/$(uri "$2")" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$3" ]; then gh api "repos/{owner}/{repo}/issues/$1/labels" -f "labels[]=$3" >/dev/null; fi
+}
+comment() { # number, markdown body
+  if [ "$LOCAL" = 1 ]; then log "(local) skipped: comment on #$1"; return 0; fi
+  gh api "repos/{owner}/{repo}/issues/$1/comments" -f body="$2" >/dev/null
+}
+
+preflight() {
+  local c
+  for c in git gh jq claude; do
+    command -v "$c" >/dev/null || die "'$c' is not on PATH"
+  done
+  TIMEOUT_BIN=$(command -v timeout || command -v gtimeout || true)
+  [ -n "$TIMEOUT_BIN" ] || die "need 'timeout' (macOS: brew install coreutils)"
+  gh auth status >/dev/null 2>&1 || die "gh is not logged in (gh auth login)"
+  # Check the labels before touching a task, so a missing one stops the loop
+  # here instead of halfway through a claim.
+  if [ "$LOCAL" = 0 ]; then
+    local have missing="" l
+    have=$(gh label list --limit 200 --json name -q '.[].name')
+    while IFS= read -r l; do
+      printf '%s\n' "$have" | grep -qxF -- "$l" || missing="$missing $l"
+    done < <(all_labels)
+    [ -z "$missing" ] || die "labels missing on the repo:$missing (run: agent-loop --config $CONF_DIR init)"
+  fi
+  # The PR body file and staged copies must never show up as changes, whatever
+  # the repo's own .gitignore says. info/exclude is shared by all worktrees.
+  local exclude
+  exclude="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$exclude")"; touch "$exclude"
+  grep -qxF "/$PR_BODY_FILE" "$exclude" || echo "/$PR_BODY_FILE" >> "$exclude"
+  grep -qxF "/$STAGE_DIR/" "$exclude" || echo "/$STAGE_DIR/" >> "$exclude"
+  mkdir -p "$RUNS_DIR"
+}
+
+OWN_LOCK=0
+acquire_lock() {
+  # A `run` loop holds the lock and its `once` children inherit it.
+  if [ -n "${AGENT_LOOP_LOCKED:-}" ]; then return 0; fi
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    local pid
+    pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      die "another agent-loop is running (pid $pid)"
+    fi
+    log "removing stale lock left by pid ${pid:-?}"
+    rm -rf "$LOCK_DIR"; mkdir "$LOCK_DIR"
+  fi
+  echo $$ > "$LOCK_DIR/pid"
+  OWN_LOCK=1
+  export AGENT_LOOP_LOCKED=1
+}
+release_lock() {
+  if [ "$OWN_LOCK" = 1 ]; then rm -rf "$LOCK_DIR"; OWN_LOCK=0; fi
+  return 0
+}
+
+is_allowed_author() {
+  [ -z "$ALLOWED_AUTHORS" ] && return 0
+  case " $ALLOWED_AUTHORS " in *" $1 "*) return 0;; esac
+  return 1
+}
+
+pick_issue() {
+  gh issue list --label "$LABEL_READY" --state open --limit 100 \
+      --json number,author,createdAt,labels \
+    | jq -r --arg allowed "$ALLOWED_AUTHORS" --arg working "$LABEL_WORKING" '
+        ($allowed | split(" ") | map(select(. != ""))) as $a
+        | map(select(($a | length) == 0 or (.author.login as $l | $a | index($l))))
+        | map(select([.labels[].name] | index($working) | not))
+        | sort_by(.createdAt) | .[0].number // empty'
+}
+
+# Only the loop's own branches: it must never push to a human's PR.
+pick_pr() {
+  gh pr list --label "$LABEL_REVISE" --state open --limit 50 \
+      --json number,headRefName,isCrossRepository,labels,createdAt \
+    | jq -r --arg p "$BRANCH_PREFIX" --arg working "$LABEL_WORKING" '
+        map(select((.headRefName | startswith($p)) and (.isCrossRepository | not)))
+        | map(select([.labels[].name] | index($working) | not))
+        | sort_by(.createdAt) | .[0].number // empty'
+}
+
+runs_today() {
+  { ls -d "$RUNS_DIR/$(date +%F)"_* 2>/dev/null || true; } | wc -l | tr -d ' '
+}
+
+# ---- the state of one task, read by the EXIT trap ----
+NUM="" KIND="" RUN_DIR="" WT="" STEP="" STATE=idle STATS="" RESULT=""
+
+hand_back() { # $1 = markdown explaining why
+  STATE=handed_back
+  log "handing #$NUM back: $(printf '%s' "$1" | head -1)"
+  printf 'handed back: %s\n' "$(printf '%s' "$1" | head -1)" > "$RUN_DIR/outcome"
+  printf '%s\n' "$1" > "$RUN_DIR/handed-back.md"
+  relabel "$NUM" "$LABEL_WORKING" "$LABEL_FAILED"
+  comment "$NUM" "$(printf '🤖 **agent-loop handed this back.**\n\n%s\n\n<sub>%s · run `%s` · worktree kept at `%s`</sub>' \
+    "$1" "${STATS:-no stats}" "$(basename "$RUN_DIR")" "$WT")"
+}
+
+on_exit() {
+  local code=$?
+  if [ "$STATE" = claimed ]; then
+    hand_back "The run stopped unexpectedly during **$STEP** (exit $code). Logs are in \`$RUN_DIR\`." || true
+  fi
+  release_lock
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+prompt_header() {
+  cat "$ENGINE_DIR/prompt.md"
+  if [ -f "$CONF_DIR/instructions.md" ]; then
+    printf '\n## Project-specific rules\n\n'
+    cat "$CONF_DIR/instructions.md"
+  fi
+}
+
+issue_section() { # $1 = issue json (title, url, body, comments)
+  printf '<issue-body>\n%s\n</issue-body>\n' "$(jq -r '.body // ""' <<<"$1")"
+  local comments
+  comments=$(jq -r --arg allowed "$ALLOWED_AUTHORS" '
+      ($allowed | split(" ") | map(select(. != ""))) as $a
+      | .comments
+      | map(select(($a | length) == 0 or (.author.login as $l | $a | index($l))))
+      | map(select(.body | startswith("🤖") | not))
+      | .[] | "<comment author=\"\(.author.login)\">\n\(.body)\n</comment>\n"' <<<"$1")
+  if [ -n "$comments" ]; then printf '\n### Discussion on the issue\n\n%s\n' "$comments"; fi
+}
+
+# ---- steps shared by new issues and PR revisions ----
+# Each step hands the task back and exits on failure. Call them plainly, never
+# as `step || ...`: bash switches off `set -e` inside a function called that
+# way, so an unexpected failure in it would be ignored and the run would carry
+# on in a broken state.
+
+# The worktree is detached rather than on the task's branch, and pushes name
+# the branch explicitly. Git refuses to check one branch out in two places, so
+# a branch you have checked out yourself, to review it say, would otherwise
+# block the loop.
+prepare_worktree() { # $1 = commit to start from
+  STEP=worktree
+  if [ -d "$WT" ]; then git -C "$ROOT" worktree remove --force "$WT"; fi
+  git -C "$ROOT" worktree prune
+  mkdir -p "$WORKTREE_ROOT"
+  git -C "$ROOT" worktree add -q --detach "$WT" "$1"
+
+  STEP=setup
+  if [ -x "$CONF_DIR/setup.sh" ]; then
+    log "setup"
+    if ! (cd "$WT" && MAIN_ROOT="$ROOT" "$CONF_DIR/setup.sh") > "$RUN_DIR/setup.log" 2>&1; then
+      hand_back "$(printf 'The setup hook failed before the agent started:\n\n```\n%s\n```' "$(tail -30 "$RUN_DIR/setup.log")")"
+      exit 1
+    fi
+  fi
+}
+
+run_agent() { # runs $RUN_DIR/prompt.md in $WT; sets RESULT and STATS
+  STEP=agent
+  log "agent working (timeout ${TASK_TIMEOUT_MIN}m, budget \$${MAX_BUDGET_USD:-∞})"
+  # stream-json writes each step as it happens, so `agent-loop logs` can follow it.
+  local args=(-p --output-format stream-json --verbose --permission-mode acceptEdits)
+  if [ -n "$MODEL" ]; then args+=(--model "$MODEL"); fi
+  if [ -n "$MAX_BUDGET_USD" ]; then args+=(--max-budget-usd "$MAX_BUDGET_USD"); fi
+  args+=(--disallowedTools "${DISALLOWED_TOOLS[@]}" --allowedTools "${ALLOWED_TOOLS[@]}")
+  local started code=0
+  started=$(date +%s)
+  (cd "$WT" && "$TIMEOUT_BIN" "${TASK_TIMEOUT_MIN}m" claude "${args[@]}" < "$RUN_DIR/prompt.md") \
+    > "$RUN_DIR/claude.jsonl" 2> "$RUN_DIR/claude.stderr" || code=$?
+  jq -c 'select(.type == "result")' "$RUN_DIR/claude.jsonl" 2>/dev/null | tail -1 > "$RUN_DIR/claude.json" || true
+
+  local secs cost turns is_error subtype
+  secs=$(( $(date +%s) - started ))
+  RESULT=$(jq -r '.result // ""' "$RUN_DIR/claude.json" 2>/dev/null || true)
+  cost=$(jq -r '(.total_cost_usd // 0) * 100 | round / 100' "$RUN_DIR/claude.json" 2>/dev/null || echo "?")
+  turns=$(jq -r '.num_turns // "?"' "$RUN_DIR/claude.json" 2>/dev/null || echo "?")
+  is_error=$(jq -r '.is_error // false' "$RUN_DIR/claude.json" 2>/dev/null || echo true)
+  subtype=$(jq -r '.subtype // ""' "$RUN_DIR/claude.json" 2>/dev/null || true)
+  STATS="$turns turns · \$$cost · $((secs / 60))m$((secs % 60))s"
+  log "agent finished: $STATS (exit $code)"
+
+  if [ "$code" = 124 ]; then
+    hand_back "The agent timed out after $TASK_TIMEOUT_MIN minutes."; exit 1
+  fi
+  if [ "$code" != 0 ] || [ "$is_error" = true ]; then
+    hand_back "$(printf 'The agent run failed (exit %s%s):\n\n```\n%s\n```' "$code" "${subtype:+, $subtype}" \
+      "$( { tail -20 "$RUN_DIR/claude.stderr"; printf '%s' "$RESULT"; } | truncate_text 3000)")"
+    exit 1
+  fi
+}
+
+apply_staged() {
+  STEP=staged
+  [ -d "$WT/$STAGE_DIR" ] || return 0
+  local staged f p ok applied=""
+  for staged in $(cd "$WT/$STAGE_DIR" && find . -type f | sed 's|^\./||'); do
+    f=$(printf '%s' "$staged" | sed -E 's#(^|/)dot-#\1.#g')
+    ok=0
+    for p in ${STAGED_PATHS[@]+"${STAGED_PATHS[@]}"}; do
+      case "$f" in "$p"*) ok=1 ;; esac
+    done
+    if [ "$ok" = 0 ]; then
+      hand_back "The agent staged \`$f\`, which isn't under STAGED_PATHS."; exit 1
+    fi
+    mkdir -p "$WT/$(dirname "$f")"
+    cp "$WT/$STAGE_DIR/$staged" "$WT/$f"
+    applied="$applied $f"
+  done
+  rm -rf "$WT/$STAGE_DIR"
+  if [ -n "$applied" ] && [ -n "$(git -C "$WT" status --porcelain -- $applied)" ]; then
+    git -C "$WT" add -- $applied
+    git -C "$WT" commit -q -m "Update$(printf ' %s' $applied)"
+    log "applied staged files:$applied"
+  fi
+}
+
+check_branch() { # $1 = commit this run started from, $2 = commit the branch started from
+  STEP=checks
+  cp "$WT/$PR_BODY_FILE" "$RUN_DIR/pr.md" 2>/dev/null || true
+  if [ -f "$RUN_DIR/pr.md" ] && head -1 "$RUN_DIR/pr.md" | grep -q '^BLOCKED:'; then
+    hand_back "$(printf 'The agent stopped and needs a human:\n\n%s' "$(truncate_text 6000 < "$RUN_DIR/pr.md")")"
+    exit 1
+  fi
+  if [ "$(git -C "$WT" rev-list --count "$1..HEAD")" = 0 ]; then
+    hand_back "$(printf 'The agent made no commits. Its last message:\n\n%s' "$(printf '%s' "$RESULT" | truncate_text 3000)")"
+    exit 1
+  fi
+  if ! git -C "$WT" merge-base --is-ancestor "$1" HEAD; then
+    hand_back "The agent rewrote commits that were already on the branch."
+    exit 1
+  fi
+  local dirty
+  dirty=$(git -C "$WT" status --porcelain)
+  if [ -n "$dirty" ]; then
+    hand_back "$(printf 'The agent left uncommitted changes:\n\n```\n%s\n```' "$(printf '%s' "$dirty" | truncate_text 2000)")"
+    exit 1
+  fi
+  local changed touched="" p
+  changed=$(git -C "$WT" diff --name-only "$2..HEAD")
+  for p in "${PROTECTED_PATHS[@]}"; do
+    touched="$touched$(printf '%s\n' "$changed" | awk -v p="$p" 'index($0, p) == 1')"$'\n'
+  done
+  touched=$(printf '%s' "$touched" | sed '/^$/d')
+  if [ -n "$touched" ]; then
+    hand_back "$(printf 'The change touches protected paths, which need a human:\n\n```\n%s\n```' "$touched")"
+    exit 1
+  fi
+}
+
+run_verify() { # $1 = commit the branch started from, $2 = branch name
+  STEP=verify
+  [ -x "$CONF_DIR/verify.sh" ] || return 0
+  log "verifying"
+  if ! (cd "$WT" && BASE_REF="$1" MAIN_ROOT="$ROOT" \
+        "$TIMEOUT_BIN" "${VERIFY_TIMEOUT_MIN}m" "$CONF_DIR/verify.sh") > "$RUN_DIR/verify.log" 2>&1; then
+    hand_back "$(printf 'Verification failed on the agent'"'"'s branch `%s`:\n\n```\n%s\n```' \
+      "$2" "$(tail -40 "$RUN_DIR/verify.log")")"
+    exit 1
+  fi
+}
+
+finish_local() { # $1 = branch, $2 = commit to diff from
+  STATE=done
+  echo "local: verified on $1 ($STATS)" > "$RUN_DIR/outcome"
+  log "done (local). Review with: git -C $WT log -p $2..HEAD  (branch it with: git -C $WT switch -c $1)"
+}
+
+# ---- task: a new issue ----
+work_issue() { # $1 = issue number, $2 = dry-run flag
+  NUM=$1 KIND=issue
+  local dry=$2 json title author state branch base_sha pr
+  json=$(gh issue view "$NUM" --json number,title,body,author,url,state,labels,comments)
+  title=$(jq -r .title <<<"$json")
+  author=$(jq -r .author.login <<<"$json")
+  state=$(jq -r .state <<<"$json")
+  [ "$state" = OPEN ] || die "#$NUM is $state"
+  is_allowed_author "$author" || die "#$NUM was opened by $author, who is not in ALLOWED_AUTHORS"
+
+  branch="$BRANCH_PREFIX$NUM"
+  WT="$WORKTREE_ROOT/issue-$NUM"
+
+  pr=$(gh pr list --head "$branch" --state open --json url -q '.[0].url // empty')
+  if [ -n "$pr" ]; then
+    log "#$NUM already has an open PR ($pr); not starting a second one"
+    if [ "$dry" = 0 ]; then
+      relabel "$NUM" "$LABEL_READY" "$LABEL_PR"
+      comment "$NUM" "🤖 agent-loop skipped this: $pr is still open for it. To change that PR, review it and label it \`$LABEL_REVISE\`. To start over, close it and relabel this issue."
+    fi
+    return 1
+  fi
+
+  local prompt
+  prompt=$(prompt_header
+    printf '\n## The task: issue #%s — %s\n\n%s\n\n' "$NUM" "$title" "$(jq -r .url <<<"$json")"
+    issue_section "$json")
+
+  if [ "$dry" = 1 ]; then
+    printf 'issue:    #%s  %s\nauthor:   %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n' \
+      "$NUM" "$title" "$author" "$branch" "$WT" "$prompt"
+    return 0
+  fi
+
+  RUN_DIR="$RUNS_DIR/$(date +%F_%H%M%S)-issue-$NUM"
+  mkdir -p "$RUN_DIR"
+  printf '%s\n' "$prompt" > "$RUN_DIR/prompt.md"
+  log "#$NUM $title → $RUN_DIR"
+
+  STEP=claim STATE=claimed
+  relabel "$NUM" "$LABEL_READY" "$LABEL_WORKING"
+
+  git -C "$ROOT" fetch -q "$REMOTE" "$BASE_BRANCH"
+  base_sha=$(git -C "$ROOT" rev-parse "$REMOTE/$BASE_BRANCH")
+  prepare_worktree "$base_sha"
+  run_agent
+  apply_staged
+  check_branch "$base_sha" "$base_sha"
+  run_verify "$base_sha" "$branch"
+  if [ "$LOCAL" = 1 ]; then finish_local "$branch" "$base_sha"; return 0; fi
+
+  STEP=push
+  git -C "$WT" push -q --force "$REMOTE" "HEAD:refs/heads/$branch"
+
+  STEP=pr
+  {
+    if [ -s "$RUN_DIR/pr.md" ]; then cat "$RUN_DIR/pr.md"
+    else git -C "$WT" log --reverse --format='- %s' "$base_sha..HEAD"; fi
+    printf '\n\nCloses #%s\n\n---\n<sub>🤖 Opened by agent-loop · %s · run `%s` · review it, then label `%s` to have your comments addressed</sub>\n' \
+      "$NUM" "$STATS" "$(basename "$RUN_DIR")" "$LABEL_REVISE"
+  } > "$RUN_DIR/pr-final.md"
+  pr=$(gh pr create --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUN_DIR/pr-final.md")
+  log "opened $pr"
+
+  STEP=label
+  relabel "$NUM" "$LABEL_WORKING" "$LABEL_PR"
+  STATE=done
+
+  local merge=0 merge_note=""
+  case "$MERGE_POLICY" in
+    always) merge=1 ;;
+    label) if jq -e --arg l "$LABEL_AUTOMERGE" '[.labels[].name] | index($l)' <<<"$json" >/dev/null; then merge=1; fi ;;
+  esac
+  if [ "$merge" = 1 ]; then
+    if gh pr merge "$pr" --auto "--$MERGE_METHOD" --delete-branch >/dev/null 2>"$RUN_DIR/merge.stderr"; then
+      merge_note=" Auto-merge is on: it merges once required checks pass."
+    else
+      merge_note=" Auto-merge could not be enabled ($(head -1 "$RUN_DIR/merge.stderr")); merge it by hand."
+    fi
+  fi
+
+  comment "$NUM" "$(printf '🤖 Opened %s (%s).%s\n\n<details><summary>Agent summary</summary>\n\n%s\n\n</details>' \
+    "$pr" "$STATS" "$merge_note" "$(printf '%s' "$RESULT" | truncate_text 3000)")"
+  echo "PR $pr ($STATS)" > "$RUN_DIR/outcome"
+  git -C "$ROOT" worktree remove --force "$WT"
+  log "done: $pr"
+}
+
+# ---- task: revise one of the loop's own PRs from its review ----
+PR_QUERY='query($owner: String!, $name: String!, $n: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+    number title body url state headRefName isCrossRepository
+    reviewThreads(first: 100) { nodes { isResolved isOutdated path line originalLine
+      comments(first: 50) { nodes { author { login } body } } } }
+    reviews(last: 50) { nodes { author { login } body state submittedAt } }
+    comments(last: 100) { nodes { author { login } body createdAt } }
+  } } }'
+
+# What the reviewer still wants: every unresolved review thread, plus review
+# summaries and PR comments newer than the loop's last reply. The loop's own
+# comments start with 🤖, which is how it finds that reply.
+review_feedback() { # $1 = PR json
+  jq -r --arg allowed "$ALLOWED_AUTHORS" '
+    def ok($a): ($a | length) == 0 or (.author.login as $l | $a | index($l));
+    ($allowed | split(" ") | map(select(. != ""))) as $a
+    | ([.comments.nodes[] | select(.body | startswith("🤖")) | .createdAt] | max // "") as $since
+    | ( [.reviewThreads.nodes[]
+          | select(.isResolved | not)
+          | select(.comments.nodes[0] | ok($a))
+          | "<review-thread file=\"\(.path)\" line=\"\(.line // .originalLine // "?")\""
+            + (if .isOutdated then " outdated=\"true\"" else "" end) + ">\n"
+            + ([.comments.nodes[] | select(ok($a))
+                | "<comment author=\"\(.author.login)\">\n\(.body)\n</comment>"] | join("\n"))
+            + "\n</review-thread>"]
+      + [.reviews.nodes[]
+          | select(.body != "" and (.submittedAt // "") > $since and ok($a))
+          | "<review author=\"\(.author.login)\" state=\"\(.state)\">\n\(.body)\n</review>"]
+      + [.comments.nodes[]
+          | select((.body | startswith("🤖") | not) and .createdAt > $since and ok($a))
+          | "<comment author=\"\(.author.login)\">\n\(.body)\n</comment>"]
+      ) | join("\n\n")' <<<"$1"
+}
+
+revise_prompt() { # $1 = PR json, $2 = review feedback, $3 = issue number, $4 = issue json or ""
+  local json=$1 feedback=$2 issue_no=$3 issue_json=$4
+  prompt_header
+  printf '\n## The task: revise pull request #%s — %s\n\n%s\n\n' "$(jq -r .number <<<"$json")" "$(jq -r .title <<<"$json")" "$(jq -r .url <<<"$json")"
+  cat <<EOF
+You opened this pull request in an earlier run, and a reviewer has asked for
+changes. The branch is checked out with your earlier commits. Address the
+review below with **new commits on top**. Don't amend, rebase or squash; the
+reviewer is reading the history.
+
+For this run, \`$PR_BODY_FILE\` is your **reply to the reviewer**, not a PR
+description. For each point, say what you changed or why you didn't. If a
+point is unclear, make the change you can best defend and say what you
+assumed. Use \`BLOCKED:\` only if you can't act on any of the review.
+
+Review threads marked outdated="true" are on lines that have since changed.
+They may already be addressed.
+
+### The review
+
+$feedback
+
+### The pull request description you wrote
+
+<pr-description>
+$(jq -r '.body // ""' <<<"$json")
+</pr-description>
+EOF
+  if [ -n "$issue_json" ]; then
+    printf '\n### The original issue #%s — %s\n\n' "$issue_no" "$(jq -r .title <<<"$issue_json")"
+    issue_section "$issue_json"
+  fi
+}
+
+work_pr() { # $1 = PR number, $2 = dry-run flag
+  NUM=$1 KIND=pr
+  local dry=$2 json title branch issue_no issue_json="" feedback head_before merge_base
+  json=$(gh api graphql -F owner='{owner}' -F name='{repo}' -F n="$NUM" -f query="$PR_QUERY" \
+    -q .data.repository.pullRequest)
+  title=$(jq -r .title <<<"$json")
+  branch=$(jq -r .headRefName <<<"$json")
+  [ "$(jq -r .state <<<"$json")" = OPEN ] || die "PR #$NUM is not open"
+  case "$branch" in "$BRANCH_PREFIX"*) ;; *) die "PR #$NUM is on $branch, which agent-loop didn't create" ;; esac
+  [ "$(jq -r .isCrossRepository <<<"$json")" = false ] || die "PR #$NUM comes from a fork"
+  WT="$WORKTREE_ROOT/issue-${branch#"$BRANCH_PREFIX"}"
+
+  feedback=$(review_feedback "$json")
+  if [ -z "$feedback" ]; then
+    log "PR #$NUM has no unresolved review comments to address"
+    if [ "$dry" = 0 ]; then
+      relabel "$NUM" "$LABEL_REVISE" ""
+      comment "$NUM" "🤖 agent-loop found nothing to address: no unresolved review threads, and no review or comment since its last reply. Leave review comments, then label \`$LABEL_REVISE\` again."
+    fi
+    return 1
+  fi
+
+  issue_no=${branch#"$BRANCH_PREFIX"}
+  case "$issue_no" in
+    '' | *[!0-9]*) ;;
+    *) issue_json=$(gh issue view "$issue_no" --json title,url,body,comments 2>/dev/null || true) ;;
+  esac
+
+  local prompt
+  prompt=$(revise_prompt "$json" "$feedback" "$issue_no" "$issue_json")
+
+  if [ "$dry" = 1 ]; then
+    printf 'pr:       #%s  %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n' \
+      "$NUM" "$title" "$branch" "$WT" "$prompt"
+    return 0
+  fi
+
+  RUN_DIR="$RUNS_DIR/$(date +%F_%H%M%S)-pr-$NUM"
+  mkdir -p "$RUN_DIR"
+  printf '%s\n' "$prompt" > "$RUN_DIR/prompt.md"
+  log "PR #$NUM revise: $title → $RUN_DIR"
+
+  STEP=claim STATE=claimed
+  relabel "$NUM" "$LABEL_REVISE" "$LABEL_WORKING"
+
+  git -C "$ROOT" fetch -q "$REMOTE" "$BASE_BRANCH" "$branch"
+  prepare_worktree "$REMOTE/$branch"
+  head_before=$(git -C "$WT" rev-parse HEAD)
+  merge_base=$(git -C "$WT" merge-base HEAD "$REMOTE/$BASE_BRANCH")
+  rm -f "$WT/$PR_BODY_FILE"
+  run_agent
+  apply_staged
+  check_branch "$head_before" "$merge_base"
+  run_verify "$merge_base" "$branch"
+  if [ "$LOCAL" = 1 ]; then finish_local "$branch" "$head_before"; return 0; fi
+
+  STEP=push
+  # Never forced: if someone pushed to the branch meanwhile, a human sorts it out.
+  if ! git -C "$WT" push -q "$REMOTE" "HEAD:refs/heads/$branch" 2>"$RUN_DIR/push.stderr"; then
+    hand_back "$(printf 'Pushing the revision was rejected; the branch probably moved while the agent worked:\n\n```\n%s\n```' \
+      "$(cat "$RUN_DIR/push.stderr")")"
+    return 1
+  fi
+
+  STEP=label
+  relabel "$NUM" "$LABEL_WORKING" ""
+  STATE=done
+  local n reply
+  n=$(git -C "$WT" rev-list --count "$head_before..HEAD")
+  if [ -s "$RUN_DIR/pr.md" ]; then reply=$(truncate_text 8000 < "$RUN_DIR/pr.md")
+  else reply=$(printf '%s' "$RESULT" | truncate_text 3000); fi
+  comment "$NUM" "$(printf '🤖 **Pushed %s commit(s) addressing the review** (%s).\n\n%s\n\n<sub>Resolve the threads you are happy with. To go another round, label `%s` again.</sub>' \
+    "$n" "$STATS" "$reply" "$LABEL_REVISE")"
+  echo "revised PR #$NUM: $n commit(s) ($STATS)" > "$RUN_DIR/outcome"
+  git -C "$ROOT" worktree remove --force "$WT"
+  log "done: pushed $n commit(s) to PR #$NUM"
+}
+
+# ---- commands ----
+cmd_once() {
+  local issue="" pr="" dry=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --issue) issue=${2:?--issue needs a number}; shift 2 ;;
+      --pr) pr=${2:?--pr needs a number}; shift 2 ;;
+      --local) LOCAL=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  preflight
+  if [ "$dry" = 0 ]; then acquire_lock; fi
+  if [ -n "$pr" ]; then work_pr "$pr" "$dry"; return; fi
+  if [ -n "$issue" ]; then work_issue "$issue" "$dry"; return; fi
+  pr=$(pick_pr)
+  if [ -n "$pr" ]; then work_pr "$pr" "$dry"; return; fi
+  issue=$(pick_issue)
+  if [ -n "$issue" ]; then work_issue "$issue" "$dry"; return; fi
+  log "nothing labelled $LABEL_REVISE or $LABEL_READY"
+  exit 3
+}
+
+cmd_run() {
+  case " $* " in *" --local "*) LOCAL=1 ;; esac
+  preflight
+  acquire_lock
+  log "watching for '$LABEL_REVISE' PRs and '$LABEL_READY' issues every ${POLL_SECONDS}s, at most $TASKS_PER_DAY tasks a day"
+  while :; do
+    if [ "$(runs_today)" -ge "$TASKS_PER_DAY" ]; then
+      log "daily cap of $TASKS_PER_DAY reached"; sleep "$POLL_SECONDS"; continue
+    fi
+    local code=0
+    "$SELF" once "$@" || code=$?
+    case "$code" in
+      0) ;;
+      3) sleep "$POLL_SECONDS" ;;
+      130) exit 130 ;;
+      *) log "task ended with exit $code"; sleep 30 ;;
+    esac
+  done
+}
+
+cmd_init() {
+  # Creates only the missing labels, so colours and descriptions you've set are kept.
+  local have
+  have=$(gh label list --limit 200 --json name -q '.[].name')
+  make_label() { # name colour description
+    if printf '%s\n' "$have" | grep -qxF -- "$1"; then echo "exists:  $1"
+    else gh label create "$1" --color "$2" --description "$3" >/dev/null && echo "created: $1"; fi
+  }
+  make_label "$LABEL_READY"     0e8a16 "Ready for agent-loop to pick up"
+  make_label "$LABEL_WORKING"   fbca04 "agent-loop is working on this"
+  make_label "$LABEL_PR"        1d76db "agent-loop opened a PR"
+  make_label "$LABEL_FAILED"    d93f0b "agent-loop handed this back"
+  make_label "$LABEL_AUTOMERGE" 5319e7 "Let agent-loop enable auto-merge on its PR"
+  make_label "$LABEL_REVISE"    c5def5 "Reviewed: have agent-loop address the review comments"
+}
+
+cmd_logs() {
+  local run=${1:-}
+  if [ -z "$run" ]; then run=$(ls -1d "$RUNS_DIR"/20* 2>/dev/null | tail -1); fi
+  case "$run" in /*) ;; *) [ -d "$run" ] || run="$RUNS_DIR/$run" ;; esac
+  [ -f "$run/claude.jsonl" ] || die "no agent log in ${run:-$RUNS_DIR} yet"
+  log "$(basename "$run")  ($(cat "$run/outcome" 2>/dev/null || echo 'in progress — Ctrl-C to stop following'))"
+  local follow=(cat)
+  if [ ! -f "$run/outcome" ]; then follow=(tail -n +1 -f); fi
+  "${follow[@]}" "$run/claude.jsonl" | jq -r --unbuffered '
+    if .type == "assistant" then
+      .message.content[]
+      | if .type == "text" then "💬 " + .text
+        elif .type == "tool_use" then "🔧 " + .name + "  "
+          + ((.input.command // .input.file_path // .input.pattern // .input.path // "") | tostring | .[0:160])
+        else empty end
+    elif .type == "user" then
+      .message.content[]? | select(type == "object" and .type == "tool_result" and .is_error == true)
+      | "   ⚠️  " + ((.content | tostring) | .[0:240])
+    elif .type == "result" then
+      "🏁 " + .subtype + " · " + (.num_turns | tostring) + " turns · $"
+        + ((.total_cost_usd // 0) * 100 | round / 100 | tostring)
+    else empty end'
+}
+
+cmd_status() {
+  local l d
+  while IFS= read -r l; do
+    [ "$l" = "$LABEL_AUTOMERGE" ] && continue
+    echo "== $l"
+    gh api -X GET "repos/{owner}/{repo}/issues" -f labels="$l" -f state=open -f per_page=50 \
+      -q '.[] | "  \(if .pull_request then "PR" else "  " end) #\(.number)  \(.title)"'
+  done < <(all_labels)
+  echo "== recent runs ($(runs_today) today, cap $TASKS_PER_DAY)"
+  for d in $(ls -1d "$RUNS_DIR"/20* 2>/dev/null | tail -10); do
+    printf '  %s  %s\n' "$(basename "$d")" "$(cat "$d/outcome" 2>/dev/null || echo '(running, or crashed)')"
+  done
+  if [ -f "$LOCK_DIR/pid" ]; then echo "== a loop is running (pid $(cat "$LOCK_DIR/pid"))"; fi
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  once) cmd_once "$@" ;;
+  run) cmd_run "$@" ;;
+  init) cmd_init ;;
+  status) cmd_status ;;
+  logs) cmd_logs "$@" ;;
+  *) sed -n '2,33p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
