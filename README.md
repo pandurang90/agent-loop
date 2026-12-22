@@ -35,6 +35,10 @@ read-only dashboard you can run alongside it:
 
 <sub>Screenshots use made-up data from `python3 ui/demo.py`.</sub>
 
+**Full documentation:** [`docs/index.html`](docs/index.html) covers getting
+started, every flow, all settings, operating it continuously, and
+troubleshooting. Open it in a browser from your clone.
+
 ## Requirements
 
 **On your machine**
@@ -333,6 +337,7 @@ Issues and pull requests are welcome. The code is small:
 | `ui/demo.py` | the dashboard on made-up data, for UI work and screenshots |
 | `examples/` | starting config directories |
 | `test/` | the test runner and the fake `gh` and `claude` it drives |
+| `docs/` | the full documentation page and the screenshots |
 
 Before sending a change:
 

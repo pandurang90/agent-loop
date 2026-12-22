@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-loop documentation</title>
+<meta name="description" content="agent-loop: an unattended loop around Claude Code that plans, implements, verifies and reviews labelled GitHub issues, and opens pull requests.">
+<style>
+  :root {
+    color-scheme: light;
+    --page: #ffffff; --side: #f7f7f8; --surface: #f3f3f4; --ink: #18181b; --ink-2: #5b5b66;
+    --hair: #e4e4e7; --accent: #2563eb; --accent-soft: #eff4ff; --code: #f4f4f5;
+    --good: #0a7d1f; --warn: #a15c00; --bad: #c42b2b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #111113; --side: #18181b; --surface: #1f1f23; --ink: #ececef; --ink-2: #a1a1aa;
+      --hair: #2e2e33; --accent: #6b9bff; --accent-soft: #1a2440; --code: #1c1c20;
+      --good: #4ccf62; --warn: #f0b545; --bad: #ff7070;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-padding-top: 20px; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 16px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .layout { display: grid; grid-template-columns: 272px minmax(0, 1fr); min-height: 100vh; }
+  nav { position: sticky; top: 0; height: 100vh; overflow-y: auto; background: var(--side);
+        border-right: 1px solid var(--hair); padding: 24px 18px 40px; font-size: 14px; }
+  nav .brand { font-weight: 700; font-size: 17px; color: var(--ink); display: block; margin-bottom: 2px; }
+  nav .tag { color: var(--ink-2); font-size: 13px; margin-bottom: 20px; }
+  nav h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-2);
+           margin: 20px 0 6px; font-weight: 600; }
+  nav a { display: block; color: var(--ink); padding: 3px 10px; border-radius: 6px; margin: 1px 0; }
+  nav a:hover { background: var(--surface); text-decoration: none; }
+  nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+  .menu { display: none; }
+
+  main { padding: 40px 56px 120px; max-width: 980px; }
+  h1 { font-size: 40px; line-height: 1.15; margin: 0 0 12px; letter-spacing: -.02em; }
+  .lede { font-size: 19px; color: var(--ink-2); margin: 0 0 28px; max-width: 760px; }
+  h2 { font-size: 27px; margin: 72px 0 14px; padding-top: 8px; letter-spacing: -.01em;
+       border-top: 1px solid var(--hair); padding-top: 32px; }
+  h3 { font-size: 19px; margin: 34px 0 8px; }
+  h2 a.anchor, h3 a.anchor { color: var(--hair); margin-left: 8px; font-weight: 400; visibility: hidden; }
+  h2:hover a.anchor, h3:hover a.anchor { visibility: visible; }
+  p, li { max-width: 760px; }
+  code { font: 0.88em var(--mono); background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  pre { position: relative; background: var(--code); border: 1px solid var(--hair); border-radius: 8px;
+        padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 var(--mono); margin: 14px 0; }
+  pre code { background: none; padding: 0; font: inherit; }
+  pre .c { color: var(--ink-2); }
+  button.copy { position: absolute; top: 8px; right: 8px; font: 12px system-ui, sans-serif;
+                background: var(--page); color: var(--ink-2); border: 1px solid var(--hair);
+                border-radius: 6px; padding: 2px 8px; cursor: pointer; opacity: 0; }
+  pre:hover button.copy, button.copy:focus { opacity: 1; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+  th { text-align: left; font-weight: 600; padding: 8px 10px; border-bottom: 2px solid var(--hair); white-space: nowrap; }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+  td code { white-space: nowrap; }
+  .wrap td code { white-space: normal; }
+  .note { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 12px 16px;
+          border-radius: 0 8px 8px 0; margin: 18px 0; }
+  .warn { background: var(--surface); border-left: 3px solid var(--warn); padding: 12px 16px;
+          border-radius: 0 8px 8px 0; margin: 18px 0; }
+  .note p, .warn p { margin: 0; }
+  figure { margin: 22px 0; }
+  figure img { width: 100%; border: 1px solid var(--hair); border-radius: 10px; display: block; }
+  figcaption { color: var(--ink-2); font-size: 13.5px; margin-top: 8px; }
+  .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 18px 0; }
+  .card { border: 1px solid var(--hair); border-radius: 10px; padding: 16px; background: var(--page); }
+  .card h4 { margin: 0 0 4px; font-size: 16px; }
+  .card .when { color: var(--ink-2); font-size: 13px; margin-bottom: 8px; }
+  .card p { margin: 0; font-size: 14.5px; }
+
+  /* flow diagram */
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0 6px; }
+  .flow .s { border: 1px solid var(--hair); background: var(--surface); border-radius: 8px;
+             padding: 6px 11px; font-size: 14px; white-space: nowrap; }
+  .flow .s.role { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  .flow .s.you { border-style: dashed; }
+  .flow .s.label { font-family: var(--mono); font-size: 12.5px; }
+  .flow .a { color: var(--ink-2); }
+  .legend { font-size: 13px; color: var(--ink-2); display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 6px; }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+                         margin-right: 6px; vertical-align: -1px; border: 1px solid var(--hair); background: var(--surface); }
+  .legend .lr::before { border-color: var(--accent); background: var(--accent-soft); }
+  .legend .ly::before { border-style: dashed; }
+
+  .ok { color: var(--good); font-weight: 600; }
+  .bad { color: var(--bad); font-weight: 600; }
+  .mid { color: var(--warn); font-weight: 600; }
+  footer { margin-top: 80px; color: var(--ink-2); font-size: 14px; border-top: 1px solid var(--hair); padding-top: 20px; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    table { display: block; overflow-x: auto; }
+    .flow .s { white-space: normal; }
+    nav { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--hair); }
+    nav .links { display: none; }
+    nav.open .links { display: block; }
+    .menu { display: inline-block; margin-top: 6px; font: inherit; font-size: 13px; background: var(--page);
+            color: var(--ink); border: 1px solid var(--hair); border-radius: 6px; padding: 3px 10px; }
+    main { padding: 28px 20px 80px; }
+    .cards { grid-template-columns: 1fr; }
+    h1 { font-size: 32px; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav id="nav" aria-label="Documentation">
+  <a class="brand" href="#top">agent-loop</a>
+  <div class="tag">Labelled issues in, reviewed PRs out</div>
+  <button class="menu" type="button" onclick="document.getElementById('nav').classList.toggle('open')">Contents</button>
+  <div class="links">
+    <h4>Start here</h4>
+    <a href="#overview">Overview</a>
+    <a href="#requirements">Requirements</a>
+    <a href="#install">Install</a>
+    <a href="#quick-start">Quick start</a>
+    <a href="#first-task">Your first task, step by step</a>
+    <h4>How it works</h4>
+    <a href="#labels">Labels and the pipeline</a>
+    <a href="#roles">The three roles</a>
+    <a href="#flow-plan">Flow: planning</a>
+    <a href="#flow-build">Flow: building</a>
+    <a href="#flow-revise">Flow: revising a PR</a>
+    <a href="#outcomes">Outcomes and hand-backs</a>
+    <h4>Reference</h4>
+    <a href="#commands">Commands</a>
+    <a href="#config-dir">The config directory</a>
+    <a href="#settings">All settings</a>
+    <a href="#verify">Writing verify.sh and setup.sh</a>
+    <a href="#prompts">Prompts and project rules</a>
+    <a href="#paths">Protected and staged paths</a>
+    <a href="#runs">Run logs and run.json</a>
+    <a href="#dashboard">The dashboard</a>
+    <h4>Operating it</h4>
+    <a href="#continuous">Running continuously</a>
+    <a href="#costs">Costs and limits</a>
+    <a href="#safety">Safety model</a>
+    <a href="#troubleshooting">Troubleshooting</a>
+    <h4>Project</h4>
+    <a href="#examples">Examples</a>
+    <a href="#development">Development and tests</a>
+    <a href="#layout">Repository layout</a>
+  </div>
+</nav>
+
+<main id="top">
+<h1>agent-loop</h1>
+<p class="lede">An unattended loop around Claude Code. Label a GitHub issue, and it plans the work, writes the change in an isolated git worktree, runs your verification itself, has an independent reviewer read the diff, and opens a pull request. You stay the one who merges.</p>
+
+<figure>
+  <img src="images/dashboard.png" alt="The agent-loop dashboard: a pipeline board of issues by label, the runs with their status, review outcome, cost and time, cost per day by role, and the reviewer's verdicts next to what became of each PR">
+  <figcaption>The local dashboard (<code>agent-loop ui</code>), shown here on made-up data from <code>python3 ui/demo.py</code>.</figcaption>
+</figure>
+
+<!-- ============================================================ -->
+<h2 id="overview">Overview<a class="anchor" href="#overview">#</a></h2>
+<p>agent-loop turns GitHub labels into a work queue for Claude Code. It is one bash script and a config directory per project. There is no server to run and nothing to install into your project.</p>
+<ul>
+  <li><strong>You decide what gets worked on</strong>, by labelling issues. Only issues and comments from logins you list are ever read.</li>
+  <li><strong>Agents do the work</strong> in three separate roles: a <em>moderator</em> that plans, an <em>implementer</em> that writes the change, and a <em>reviewer</em> that checks it.</li>
+  <li><strong>The script is the referee.</strong> It makes the worktrees, runs your tests, checks what changed, pushes, opens the PR and labels the issue. No agent can push, comment or label, so no agent can talk its way past a check.</li>
+  <li><strong>You review and merge.</strong> Comment on the PR as you would on anyone's, label it <code>agent:revise</code>, and it addresses your comments with new commits.</li>
+</ul>
+
+<div class="legend"><span class="lr">an agent role</span><span class="ly">you</span><span>the script</span></div>
+<div class="flow">
+  <span class="s you">You label an issue</span><span class="a">→</span>
+  <span class="s role">Moderator plans</span><span class="a">→</span>
+  <span class="s you">You approve the plan</span><span class="a">→</span>
+  <span class="s">Fresh worktree + setup.sh</span><span class="a">→</span>
+  <span class="s role">Implementer writes</span><span class="a">→</span>
+  <span class="s">Checks + verify.sh</span><span class="a">→</span>
+  <span class="s role">Reviewer reads the diff</span><span class="a">→</span>
+  <span class="s">Push + PR</span><span class="a">→</span>
+  <span class="s you">You review and merge</span>
+</div>
+<p style="font-size:14px;color:var(--ink-2)">Planning is optional: label an issue <code>agent:ready</code> to skip straight to the implementer. Review findings loop back to the implementer before any PR exists.</p>
+
+<!-- ============================================================ -->
+<h2 id="requirements">Requirements<a class="anchor" href="#requirements">#</a></h2>
+<h3>On your machine</h3>
+<table>
+  <thead><tr><th>Tool</th><th>Why</th><th>Check</th></tr></thead>
+  <tbody>
+    <tr><td>macOS or Linux, bash 3.2+</td><td>The loop is a bash script. macOS's own bash is fine.</td><td><code>bash --version</code></td></tr>
+    <tr><td><a href="https://claude.com/claude-code">Claude Code</a></td><td>Runs the agents. Needs <code>claude -p --json-schema</code> and <code>--max-budget-usd</code>; tested with 2.1.350.</td><td><code>claude --version</code></td></tr>
+    <tr><td><a href="https://cli.github.com">GitHub CLI</a> (<code>gh</code>)</td><td>Reads issues; labels, comments and opens PRs.</td><td><code>gh --version</code></td></tr>
+    <tr><td><code>git</code> 2.31+</td><td>One worktree per task.</td><td><code>git --version</code></td></tr>
+    <tr><td><code>jq</code></td><td>Reads the agents' JSON and GitHub's.</td><td><code>jq --version</code></td></tr>
+    <tr><td><code>timeout</code> (GNU coreutils)</td><td>The wall-clock limit per role. On macOS it is installed as <code>gtimeout</code>; either works.</td><td><code>gtimeout --version</code></td></tr>
+    <tr><td><code>python3</code> 3.9+</td><td>Only for the dashboard.</td><td><code>python3 --version</code></td></tr>
+  </tbody>
+</table>
+<h3>On GitHub</h3>
+<ul>
+  <li>A repository with issues enabled, and a local clone of it whose <code>origin</code> remote points at it. The loop branches from <code>main</code>; set <code>BASE_BRANCH</code> if yours differs.</li>
+  <li>A <code>gh</code> login with write access to that repository. <code>gh auth login</code> with the default <code>repo</code> scope is enough.</li>
+  <li>Recommended: branch protection on <code>main</code> with your CI required, so even an auto-merged PR must pass CI.</li>
+</ul>
+<h3>An account for Claude Code</h3>
+<p>A Claude subscription or an Anthropic API key that can run Claude Code headless. The agents use that account's usage; see <a href="#costs">Costs and limits</a>.</p>
+
+<!-- ============================================================ -->
+<h2 id="install">Install<a class="anchor" href="#install">#</a></h2>
+<h3>macOS (Homebrew)</h3>
+<pre><code>brew install gh jq coreutils git
+curl -fsSL https://claude.ai/install.sh | bash     <span class="c"># Claude Code; see its docs for other ways</span></code></pre>
+<h3>Debian or Ubuntu</h3>
+<pre><code>sudo apt install git jq coreutils python3
+<span class="c"># gh: follow https://github.com/cli/cli/blob/trunk/docs/install_linux.md</span>
+curl -fsSL https://claude.ai/install.sh | bash</code></pre>
+<h3>Log in, once</h3>
+<pre><code>claude            <span class="c"># follow the login prompt, then /exit (or set ANTHROPIC_API_KEY)</span>
+gh auth login     <span class="c"># GitHub.com, HTTPS or SSH, log in with a browser</span></code></pre>
+<h3>Get agent-loop</h3>
+<pre><code>git clone https://github.com/pandurang90/agent-loop.git
+cd agent-loop
+<span class="c"># optional: put it on PATH; it follows the link to find its prompts and dashboard</span>
+mkdir -p ~/.local/bin &amp;&amp; ln -s "$PWD/agent-loop" ~/.local/bin/agent-loop</code></pre>
+<h3>Check everything is in place</h3>
+<pre><code>for c in git gh jq claude; do command -v "$c" &gt;/dev/null &amp;&amp; echo "ok   $c" || echo "MISSING $c"; done
+command -v timeout &gt;/dev/null || command -v gtimeout &gt;/dev/null &amp;&amp; echo "ok   timeout" || echo "MISSING timeout"
+gh auth status &amp;&amp; claude --version</code></pre>
+<p>agent-loop runs the same checks before every task and stops with a message naming what's missing.</p>
+
+<!-- ============================================================ -->
+<h2 id="quick-start">Quick start<a class="anchor" href="#quick-start">#</a></h2>
+<p>From the agent-loop clone:</p>
+<pre><code><span class="c"># 1. A config directory for your project, kept outside the repo</span>
+mkdir -p ~/.config/agent-loop
+cp -r examples/minimal ~/.config/agent-loop/myapp     <span class="c"># or examples/rails</span>
+$EDITOR ~/.config/agent-loop/myapp/config.sh          <span class="c"># set REPO and ALLOWED_AUTHORS</span>
+
+<span class="c"># 2. Create the labels on the repo</span>
+./agent-loop --config ~/.config/agent-loop/myapp init
+
+<span class="c"># 3. Label an issue agent:ready (or agent:proposed), then try it with no GitHub writes</span>
+./agent-loop --config ~/.config/agent-loop/myapp once --dry-run            <span class="c"># just show the prompt</span>
+./agent-loop --config ~/.config/agent-loop/myapp once --issue 12 --local   <span class="c"># do the work, don't push</span>
+./agent-loop --config ~/.config/agent-loop/myapp once --triage 12 --local  <span class="c"># just the moderator</span>
+
+<span class="c"># 4. For real: one task, or forever</span>
+./agent-loop --config ~/.config/agent-loop/myapp once
+./agent-loop --config ~/.config/agent-loop/myapp run
+./agent-loop --config ~/.config/agent-loop/myapp status
+./agent-loop --config ~/.config/agent-loop/myapp logs     <span class="c"># follow the agents live</span>
+./agent-loop --config ~/.config/agent-loop/myapp ui       <span class="c"># dashboard at http://127.0.0.1:8765</span></code></pre>
+<div class="note"><p><strong>Tip:</strong> set <code>AGENT_LOOP_CONFIG=~/.config/agent-loop/myapp</code> in your shell and drop the <code>--config</code> flag. Without either, agent-loop looks for <code>.agent-loop/</code> in the current git repo.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="first-task">Your first task, step by step<a class="anchor" href="#first-task">#</a></h2>
+<ol>
+  <li><strong>Make the config.</strong> Copy <code>examples/minimal</code>, set <code>REPO</code> to your checkout's path and <code>ALLOWED_AUTHORS</code> to your GitHub login. Make <code>verify.sh</code> run your real tests, and add the test command to <code>ALLOWED_TOOLS</code> so the implementer can run it too.</li>
+  <li><strong>Create the labels:</strong> <code>agent-loop init</code>. It only creates the ones missing, so colours you've set are kept.</li>
+  <li><strong>Write a small, clear issue</strong>, for example "Add a <code>--version</code> flag that prints the version from <code>package.json</code>, with a test". Label it <code>agent:ready</code>.</li>
+  <li><strong>Look before it acts:</strong> <code>agent-loop once --dry-run</code> prints the issue it would pick, the branch, the worktree and the full prompt.</li>
+  <li><strong>Run it locally:</strong> <code>agent-loop once --issue N --local</code> does everything except GitHub writes: no labels, comments, push or PR. It keeps the worktree and prints a <code>git log -p</code> command to read what it did.</li>
+  <li><strong>Run it for real:</strong> <code>agent-loop once --issue N</code>. You'll get a PR with the implementer's description, the review rounds, and <code>Closes #N</code>.</li>
+  <li><strong>Review it.</strong> Leave comments, label the PR <code>agent:revise</code>, and run <code>once</code> again. Then leave it to <code>run</code>.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2 id="labels">Labels and the pipeline<a class="anchor" href="#labels">#</a></h2>
+<p>Labels are the whole interface. You apply the entry labels; the script moves the rest.</p>
+<table>
+  <thead><tr><th>Label</th><th>Who sets it</th><th>Means</th></tr></thead>
+  <tbody>
+    <tr><td><code>agent:proposed</code></td><td>you</td><td>Have the moderator plan this issue.</td></tr>
+    <tr><td><code>agent:planned</code></td><td>script</td><td>A plan is on the issue; label <code>agent:ready</code> to approve it.</td></tr>
+    <tr><td><code>agent:ready</code></td><td>you</td><td>Implement this issue.</td></tr>
+    <tr><td><code>agent:working</code></td><td>script</td><td>A run has claimed it. Nothing else picks it up meanwhile.</td></tr>
+    <tr><td><code>agent:pr-open</code></td><td>script</td><td>A PR is open for it.</td></tr>
+    <tr><td><code>agent:revise</code></td><td>you, on a PR</td><td>Address my review comments on this PR.</td></tr>
+    <tr><td><code>agent:needs-human</code></td><td>script</td><td>Handed back, with a comment saying why.</td></tr>
+    <tr><td><code>agent:auto-merge</code></td><td>you</td><td>With <code>MERGE_POLICY=label</code>: enable auto-merge on its PR if the review approved.</td></tr>
+  </tbody>
+</table>
+<p><strong>Picking order.</strong> Each pass picks one task: PRs labelled <code>agent:revise</code> first (an open review is what blocks a merge), then the oldest <code>agent:ready</code> issue, then the oldest <code>agent:proposed</code> issue. Only issues opened by <code>ALLOWED_AUTHORS</code> are picked, and only the loop's own branches (<code>agent/issue-*</code>, never from a fork) are revised. One task runs at a time per config.</p>
+<p>All label names are settings (<code>LABEL_READY</code> and so on) if you need different ones.</p>
+
+<!-- ============================================================ -->
+<h2 id="roles">The three roles<a class="anchor" href="#roles">#</a></h2>
+<p>Each role is its own <code>claude -p</code> session, started by the script with its own prompt, tools, budget, timeout and model.</p>
+<div class="cards">
+  <div class="card"><h4>Moderator</h4><div class="when">on <code>agent:proposed</code></div>
+    <p>Reads the issue and the code, and decides whether one agent can do it in one PR. Answers with a plan and acceptance criteria, questions, a suggested split, or a rejection. <strong>Read-only.</strong></p></div>
+  <div class="card"><h4>Implementer</h4><div class="when">on <code>agent:ready</code>, <code>agent:revise</code>, and review findings</div>
+    <p>Makes the smallest change that resolves the task, with tests, in commits, and writes the PR description. Can stop with <code>BLOCKED:</code> and a question. <strong>Edits accepted.</strong></p></div>
+  <div class="card"><h4>Reviewer</h4><div class="when">after each pass that passed verify.sh</div>
+    <p>Reads the diff against the issue and its acceptance criteria. Reports findings with file and line as <code>must_fix</code>, <code>should_fix</code> or <code>nit</code>. <strong>Read-only.</strong></p></div>
+</div>
+<table class="wrap">
+  <thead><tr><th>Role</th><th>Permission mode</th><th>Tools by default</th><th>Answers with</th></tr></thead>
+  <tbody>
+    <tr><td>Moderator</td><td>default, edits denied</td><td><code>Read Grep Glob</code>, <code>git log/show/grep/ls-files</code>, plus <code>MODERATOR_TOOLS</code></td><td>JSON per <code>schemas/moderator.json</code></td></tr>
+    <tr><td>Implementer</td><td><code>acceptEdits</code></td><td><code>Read Grep Glob Edit Write</code>, <code>git status/diff/log/show/add/commit/rm/mv</code>, plus your <code>ALLOWED_TOOLS</code></td><td>commits, and <code>.agent-loop-pr.md</code></td></tr>
+    <tr><td>Reviewer</td><td>default, edits denied</td><td><code>Read Grep Glob</code>, <code>git status/diff/log/show</code>, plus <code>REVIEWER_TOOLS</code></td><td>JSON per <code>schemas/review.json</code></td></tr>
+  </tbody>
+</table>
+<p>All roles are denied <code>git push</code>, <code>gh</code>, <code>WebFetch</code> and <code>WebSearch</code>. Anything not in a role's allow list is denied: headless, there is no one to approve it.</p>
+<h3>Why the reviewer is a separate process</h3>
+<p>A reviewer inside the implementer's session would share its permissions, and the implementer would decide whether to call it and whether to listen. Here the reviewer starts fresh, sees the issue, the plan and the diff but not the implementer's reasoning, and can't edit anything. The script decides what happens from the <em>findings</em>, not from the verdict word: any <code>must_fix</code> finding or unmet criterion counts as "changes", whatever the reviewer called it.</p>
+<h3>The script: the referee</h3>
+<p>It isn't an agent. It picks and claims tasks, makes worktrees, runs <code>setup.sh</code> and <code>verify.sh</code>, checks commits and paths, applies staged files, pushes, opens PRs, comments and relabels, and enforces every budget and cap.</p>
+
+<!-- ============================================================ -->
+<h2 id="flow-plan">Flow: planning (<code>agent:proposed</code>)<a class="anchor" href="#flow-plan">#</a></h2>
+<div class="flow">
+  <span class="s label">agent:proposed</span><span class="a">→</span>
+  <span class="s label">agent:working</span><span class="a">→</span>
+  <span class="s">throwaway worktree</span><span class="a">→</span>
+  <span class="s role">Moderator</span><span class="a">→</span>
+  <span class="s">comment</span><span class="a">→</span>
+  <span class="s label">agent:planned</span> <span class="a">or</span> <span class="s label">agent:needs-human</span>
+</div>
+<ol>
+  <li>The script claims the issue and makes a worktree at <code>origin/main</code> (no <code>setup.sh</code>: nothing is built or committed).</li>
+  <li>The moderator reads the repo's CLAUDE.md and the code the issue touches, then answers:
+    <ul>
+      <li><code>ready</code>: ordered steps naming files and tests, acceptance criteria a reviewer can check from a diff, likely files, and risks. Posted as a plan comment; label <code>agent:planned</code>.</li>
+      <li><code>needs_info</code>: questions only you can answer. Label <code>agent:needs-human</code>.</li>
+      <li><code>too_big</code>: a suggested split into issues that stand alone. Label <code>agent:needs-human</code>.</li>
+      <li><code>reject</code>: why it shouldn't be done as written. Label <code>agent:needs-human</code>.</li>
+    </ul></li>
+  <li><strong>You</strong> read the plan, edit the comment if you want changes, and label the issue <code>agent:ready</code>. With <code>AUTO_APPROVE_PLAN=1</code> a ready plan goes straight to <code>agent:ready</code>.</li>
+</ol>
+<div class="note"><p><strong>The plan is the contract.</strong> The comment is posted under your <code>gh</code> login with a hidden marker. The implementer gets the newest plan comment as it stands, and the reviewer checks the diff against its acceptance criteria. Only plan comments by <code>ALLOWED_AUTHORS</code> count, so nobody else can plant one.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="flow-build">Flow: building (<code>agent:ready</code>)<a class="anchor" href="#flow-build">#</a></h2>
+<div class="flow">
+  <span class="s label">agent:ready</span><span class="a">→</span>
+  <span class="s">worktree + setup.sh</span><span class="a">→</span>
+  <span class="s role">Implementer</span><span class="a">→</span>
+  <span class="s">checks</span><span class="a">→</span>
+  <span class="s">verify.sh</span><span class="a">→</span>
+  <span class="s role">Reviewer</span><span class="a">⟲ fixes</span><span class="a">→</span>
+  <span class="s">push + PR</span><span class="a">→</span>
+  <span class="s label">agent:pr-open</span>
+</div>
+<ol>
+  <li><strong>Claim.</strong> <code>agent:ready</code> → <code>agent:working</code> (and <code>agent:planned</code> is removed). If the issue already has an open PR, it's skipped with a comment.</li>
+  <li><strong>Worktree.</strong> A fresh, detached worktree from <code>origin/main</code>, next to your repo (never inside it). Then your <code>setup.sh</code>.</li>
+  <li><strong>Implementer.</strong> Gets the issue, the discussion by allowed authors, and the approved plan. It commits, and writes the PR description to <code>.agent-loop-pr.md</code> with Summary, Why, How I verified it, Risks and follow-ups, and Decisions made without asking.</li>
+  <li><strong>Checks.</strong> Commits were made; the tree is clean; no earlier commit was rewritten; no protected path changed (renames and deletes included); staged files are allowed and stay in the worktree. <code>BLOCKED:</code> hands it back with the agent's question.</li>
+  <li><strong>verify.sh.</strong> Your gate, run by the script with <code>BASE_REF</code> set.</li>
+  <li><strong>Reviewer.</strong> A fresh read-only session reads the diff. If there's a <code>must_fix</code> finding or an unmet criterion, the findings go back to <strong>the same implementer session</strong> (<code>claude --resume</code>, so it keeps its context), which fixes them in new commits. Steps 4–6 run again, at most <code>MAX_REVIEW_ROUNDS</code> times.</li>
+  <li><strong>PR.</strong> The script pushes <code>agent/issue-N</code> and opens the PR with the description, the review rounds and <code>Closes #N</code>. Label <code>agent:pr-open</code>; a summary comment on the issue; auto-merge if your policy allows it.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2 id="flow-revise">Flow: revising a PR (<code>agent:revise</code>)<a class="anchor" href="#flow-revise">#</a></h2>
+<ol>
+  <li>Review the agent's PR on GitHub: inline comments, a review summary, or plain comments. Then label the PR <code>agent:revise</code>.</li>
+  <li>The script checks out the PR's branch with its earlier commits. The implementer gets every <strong>unresolved</strong> review thread, plus review summaries and comments newer than the loop's last reply (allowed authors only), with the PR description, the original issue and its plan.</li>
+  <li>It addresses them with <strong>new commits on top</strong>; rewriting history is handed back. Its <code>.agent-loop-pr.md</code> is now a reply: for each point, what changed or why not.</li>
+  <li>The same checks, <code>verify.sh</code> over the whole PR, and the reviewer on the new commits.</li>
+  <li>The script pushes <strong>without force</strong>, replies on the PR, and removes the label. If someone pushed to the branch meanwhile, the push is rejected and the PR comes back to you.</li>
+</ol>
+<p>Resolve the threads you're happy with, and label again for another round. If there's nothing unresolved, it removes the label and says so.</p>
+<div class="note"><p>The automated reviewer's findings only go in the PR body and the loop's own 🤖 comments, never in review threads. Posted under your login, threads would come back on the next <code>agent:revise</code> as if you'd written them.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="outcomes">Outcomes and hand-backs<a class="anchor" href="#outcomes">#</a></h2>
+<h3>How a review ends</h3>
+<table>
+  <thead><tr><th>Review result</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td><span class="ok">Approved</span></td><td>A normal PR, with the review rounds and what was fixed in its body. Auto-merge allowed.</td></tr>
+    <tr><td><span class="mid">Still must-fix after the last round</span></td><td>A <strong>draft</strong> PR listing the open findings. With <code>REVIEW_UNRESOLVED=hand_back</code>, handed back instead.</td></tr>
+    <tr><td><span class="bad">Blocked</span> (the approach is wrong or dangerous)</td><td>Handed back with the reviewer's reasons.</td></tr>
+    <tr><td><span class="mid">The review didn't finish</span> (budget, timeout)</td><td>A draft PR that says it wasn't reviewed.</td></tr>
+    <tr><td>The implementer made no changes after a review</td><td>Treated as still must-fix (it disagreed; its reasons are in the PR body).</td></tr>
+  </tbody>
+</table>
+<h3>Reasons a task is handed back</h3>
+<p>A hand-back labels the issue <code>agent:needs-human</code>, posts a comment explaining why, and keeps the worktree so you can look.</p>
+<ul>
+  <li><code>setup.sh</code> failed before the agent started.</li>
+  <li>A role timed out, failed, ran out of budget, or didn't give the structured answer it was asked for.</li>
+  <li>The agent wrote <code>BLOCKED:</code>, made no commits, rewrote existing commits, or left uncommitted changes.</li>
+  <li>The change touches a protected path.</li>
+  <li>A staged file is outside <code>STAGED_PATHS</code>, maps outside the worktree, or is or goes through a symlink.</li>
+  <li><code>verify.sh</code> failed.</li>
+  <li>The reviewer blocked it (or it stayed unresolved, with <code>REVIEW_UNRESOLVED=hand_back</code>).</li>
+  <li>Pushing a revision was rejected because the branch moved.</li>
+  <li>The run stopped unexpectedly (a crash, Ctrl-C).</li>
+</ul>
+<p>To retry, fix what it says (or edit the issue), remove <code>agent:needs-human</code>, and label it <code>agent:ready</code> again.</p>
+
+<!-- ============================================================ -->
+<h2 id="commands">Commands<a class="anchor" href="#commands">#</a></h2>
+<pre><code>agent-loop [--config DIR] &lt;command&gt; [options]</code></pre>
+<table class="wrap">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>init</code></td><td>Creates the missing labels on the repo.</td></tr>
+    <tr><td><code>once [--issue N | --pr N | --triage N] [--local] [--dry-run]</code></td><td>Works one task, then exits. Without a number it picks the next one.</td></tr>
+    <tr><td><code>run [--local]</code></td><td>Polls every <code>POLL_SECONDS</code> and works tasks forever, within the daily caps.</td></tr>
+    <tr><td><code>status</code></td><td>The queue by label, the last 10 runs, today's runs and spend against the caps, and whether a loop is running.</td></tr>
+    <tr><td><code>logs [RUN]</code></td><td>Prints each role's stream for a run (the latest by default) in order, following the one being written.</td></tr>
+    <tr><td><code>gc [--days N] [--dry-run]</code></td><td>Removes worktrees older than N days (<code>GC_DAYS</code>), except one a run is using.</td></tr>
+    <tr><td><code>ui [--port N]</code></td><td>Serves the read-only dashboard on <code>127.0.0.1</code> (<code>UI_PORT</code>, 8765).</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Option</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>--config DIR</code></td><td>The project's config directory. Defaults to <code>$AGENT_LOOP_CONFIG</code>, then <code>.agent-loop/</code> in the current git repo.</td></tr>
+    <tr><td><code>--issue N</code></td><td>Implement this issue instead of picking.</td></tr>
+    <tr><td><code>--pr N</code></td><td>Revise this agent PR from its review comments.</td></tr>
+    <tr><td><code>--triage N</code></td><td>Have the moderator plan this issue.</td></tr>
+    <tr><td><code>--local</code></td><td>No GitHub writes: no labels, comments, push or PR. Keeps the worktree.</td></tr>
+    <tr><td><code>--dry-run</code></td><td>Print the task, branch, worktree and full prompt; run nothing.</td></tr>
+  </tbody>
+</table>
+<p><strong>Exit codes for <code>once</code>:</strong> <code>0</code> PR opened or updated, plan written, or local run finished; <code>1</code> handed back or failed; <code>3</code> nothing to do. <code>2</code> means no command was given, or the config directory or repo wasn't found.</p>
+
+<!-- ============================================================ -->
+<h2 id="config-dir">The config directory<a class="anchor" href="#config-dir">#</a></h2>
+<p>Keep it <strong>outside</strong> the repo it drives, and outside agent-loop's clone. It names your checkout and your GitHub login, and its <code>runs/</code> folder collects prompts, transcripts and PR text from your code.</p>
+<table class="wrap">
+  <thead><tr><th>File</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr><td><code>config.sh</code></td><td>Sourced bash. <code>REPO=</code>, <code>ALLOWED_AUTHORS=</code>, any <a href="#settings">setting</a>, env exports the agents need (<code>PATH</code> and so on), and an optional <code>notify_hook</code> function.</td></tr>
+    <tr><td><code>setup.sh</code></td><td>Runs in each new worktree before the implementer starts, with <code>MAIN_ROOT</code> set to your checkout. Build gitignored assets, copy <code>.env</code>, install dependencies.</td></tr>
+    <tr><td><code>verify.sh</code></td><td>The gate, run after every implementer pass with <code>BASE_REF</code> and <code>MAIN_ROOT</code> set. Non-zero hands the task back.</td></tr>
+    <tr><td><code>instructions.md</code></td><td>Project rules appended to every role's prompt.</td></tr>
+    <tr><td><code>reviewer.md</code>, <code>moderator.md</code></td><td>Extra notes for one role only.</td></tr>
+    <tr><td><code>prompts/ROLE.md</code></td><td>A full replacement for a role's built-in prompt (<code>implementer</code>, <code>reviewer</code> or <code>moderator</code>).</td></tr>
+    <tr><td><code>runs/</code></td><td>Created by the loop: one folder per run. See <a href="#runs">Run logs</a>.</td></tr>
+  </tbody>
+</table>
+<p>Lists add to the defaults with <code>+=</code>, for example <code>ALLOWED_TOOLS+=("Bash(npm test:*)")</code>. Assign without <code>+</code> to replace a default list.</p>
+
+<!-- ============================================================ -->
+<h2 id="settings">All settings<a class="anchor" href="#settings">#</a></h2>
+<p>Set any of these in <code>config.sh</code>. The defaults are at the top of the <code>agent-loop</code> script.</p>
+<h3>Repository and GitHub</h3>
+<table class="wrap">
+  <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>REPO</code></td><td>empty</td><td>Path to your checkout. Empty means the current git repo.</td></tr>
+    <tr><td><code>REMOTE</code></td><td><code>origin</code></td><td>The remote to fetch from and push to.</td></tr>
+    <tr><td><code>BASE_BRANCH</code></td><td><code>main</code></td><td>Branches start from, and PRs target, this branch.</td></tr>
+    <tr><td><code>BRANCH_PREFIX</code></td><td><code>agent/issue-</code></td><td>The loop's branches. It only ever revises PRs on these.</td></tr>
+    <tr><td><code>ALLOWED_AUTHORS</code></td><td>empty, <strong>required</strong></td><td>Space-separated logins. Only their issues are picked up, and only their comments, reviews and plans reach the agents.</td></tr>
+    <tr><td><code>ALLOW_ANY_AUTHOR</code></td><td><code>0</code></td><td><code>1</code> trusts anyone who can apply the labels, instead of <code>ALLOWED_AUTHORS</code>.</td></tr>
+    <tr><td><code>MERGE_POLICY</code></td><td><code>never</code></td><td><code>never</code>, <code>label</code> (the issue also carries <code>agent:auto-merge</code>), or <code>always</code>. Only approved (or unreviewed with <code>REVIEW=0</code>) PRs get auto-merge, which still waits for required checks.</td></tr>
+    <tr><td><code>MERGE_METHOD</code></td><td><code>squash</code></td><td><code>squash</code>, <code>merge</code> or <code>rebase</code>.</td></tr>
+    <tr><td><code>LABEL_PROPOSED</code> … <code>LABEL_REVISE</code></td><td><code>agent:*</code></td><td>The label names: <code>LABEL_PROPOSED</code>, <code>LABEL_PLANNED</code>, <code>LABEL_READY</code>, <code>LABEL_WORKING</code>, <code>LABEL_PR</code>, <code>LABEL_FAILED</code>, <code>LABEL_AUTOMERGE</code>, <code>LABEL_REVISE</code>.</td></tr>
+  </tbody>
+</table>
+<h3>Implementer</h3>
+<table class="wrap">
+  <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>MODEL</code></td><td>empty</td><td>Model for the implementer, and for the other roles unless they set their own. Empty is Claude Code's default.</td></tr>
+    <tr><td><code>MAX_BUDGET_USD</code></td><td><code>5</code></td><td>Dollar budget per implementer pass (each fix round is a pass).</td></tr>
+    <tr><td><code>TASK_TIMEOUT_MIN</code></td><td><code>45</code></td><td>Wall-clock limit per implementer pass.</td></tr>
+    <tr><td><code>VERIFY_TIMEOUT_MIN</code></td><td><code>30</code></td><td>Wall-clock limit for <code>verify.sh</code>.</td></tr>
+    <tr><td><code>ALLOWED_TOOLS</code></td><td>read, edit, write, local git</td><td>The implementer's allow list. Add your test and lint commands.</td></tr>
+    <tr><td><code>DISALLOWED_TOOLS</code></td><td><code>git push</code>, <code>gh</code>, web</td><td>Denied to every role.</td></tr>
+  </tbody>
+</table>
+<h3>Reviewer</h3>
+<table class="wrap">
+  <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>REVIEW</code></td><td><code>1</code></td><td><code>0</code> turns the automated review off.</td></tr>
+    <tr><td><code>MAX_REVIEW_ROUNDS</code></td><td><code>1</code></td><td>How many times findings may go back to the implementer.</td></tr>
+    <tr><td><code>REVIEW_UNRESOLVED</code></td><td><code>draft</code></td><td><code>draft</code> opens a draft PR when findings remain; <code>hand_back</code> hands it back.</td></tr>
+    <tr><td><code>REVIEWER_MODEL</code></td><td>empty (= <code>MODEL</code>)</td><td>A stronger model is often worth it here.</td></tr>
+    <tr><td><code>REVIEWER_BUDGET_USD</code></td><td><code>2</code></td><td>Per review.</td></tr>
+    <tr><td><code>REVIEWER_TIMEOUT_MIN</code></td><td><code>15</code></td><td>Per review.</td></tr>
+    <tr><td><code>REVIEW_DIFF_MAX_CHARS</code></td><td><code>120000</code></td><td>The diff in the prompt is cut here; the reviewer can read the rest with <code>git diff</code>.</td></tr>
+    <tr><td><code>REVIEWER_TOOLS</code></td><td>read, local git (read-only)</td><td>Add test commands so it can check a claim before making it.</td></tr>
+  </tbody>
+</table>
+<h3>Moderator</h3>
+<table class="wrap">
+  <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>MODERATOR_MODEL</code></td><td>empty (= <code>MODEL</code>)</td><td></td></tr>
+    <tr><td><code>MODERATOR_BUDGET_USD</code></td><td><code>1</code></td><td>Per triage.</td></tr>
+    <tr><td><code>MODERATOR_TIMEOUT_MIN</code></td><td><code>10</code></td><td>Per triage.</td></tr>
+    <tr><td><code>MODERATOR_TOOLS</code></td><td>read, <code>git log/show/grep/ls-files</code></td><td></td></tr>
+    <tr><td><code>AUTO_APPROVE_PLAN</code></td><td><code>0</code></td><td><code>1</code>: a ready plan goes straight to <code>agent:ready</code>.</td></tr>
+    <tr><td><code>READONLY_DISALLOWED</code></td><td>edit, write, commit, reset…</td><td>Denied to the moderator and reviewer on top of <code>DISALLOWED_TOOLS</code>.</td></tr>
+  </tbody>
+</table>
+<h3>Loop, limits and files</h3>
+<table class="wrap">
+  <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>POLL_SECONDS</code></td><td><code>300</code></td><td>How long <code>run</code> waits when there's nothing to do.</td></tr>
+    <tr><td><code>TASKS_PER_DAY</code></td><td><code>10</code></td><td>Runs a day, all kinds counted together. Checked by <code>run</code> between tasks.</td></tr>
+    <tr><td><code>MAX_USD_PER_DAY</code></td><td>empty (no cap)</td><td>Stops <code>run</code> from starting a task once today's runs have spent this much.</td></tr>
+    <tr><td><code>TRANSIENT_RETRIES</code></td><td><code>1</code></td><td>Reruns of a role whose failure looks transient (overloaded, rate-limited, network). Budget and turn limits are never retried.</td></tr>
+    <tr><td><code>RETRY_WAIT_SECONDS</code></td><td><code>60</code></td><td>Wait before such a retry.</td></tr>
+    <tr><td><code>PROTECTED_PATHS</code></td><td><code>.github/ .agent-loop/</code></td><td>A diff touching these is handed back. See <a href="#paths">paths</a>.</td></tr>
+    <tr><td><code>STAGED_PATHS</code></td><td>empty</td><td>Paths the agent may update through the staging handoff.</td></tr>
+    <tr><td><code>WORKTREE_ROOT</code></td><td>empty</td><td>Where worktrees go. Empty is <code>&lt;repo's parent&gt;/.agent-loop-worktrees/&lt;repo name&gt;</code>.</td></tr>
+    <tr><td><code>GC_DAYS</code></td><td><code>7</code></td><td>Default age for <code>gc</code>.</td></tr>
+    <tr><td><code>UI_PORT</code></td><td><code>8765</code></td><td>Default port for <code>ui</code>.</td></tr>
+    <tr><td><code>notify_hook</code></td><td>not defined</td><td>A function <code>notify_hook TITLE MESSAGE</code>, called on hand-backs, PRs, revisions and plans.</td></tr>
+  </tbody>
+</table>
+<pre><code><span class="c"># config.sh: a fuller example</span>
+REPO="$HOME/code/shop"
+ALLOWED_AUTHORS="your-login a-teammate"
+MERGE_POLICY=label
+ALLOWED_TOOLS+=("Bash(npm test:*)" "Bash(npm run lint:*)")
+REVIEWER_TOOLS+=("Bash(npm test:*)")
+REVIEWER_MODEL=opus
+MAX_USD_PER_DAY=40
+PROTECTED_PATHS+=(package.json package-lock.json)
+notify_hook() { osascript -e "display notification \"$2\" with title \"$1\""; }</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="verify">Writing verify.sh and setup.sh<a class="anchor" href="#verify">#</a></h2>
+<p><code>verify.sh</code> is what makes a PR trustworthy: the script runs it itself, so the agent's "tests pass" is never taken on its word. It runs in the agent's worktree after every implementer pass, including each review fix.</p>
+<ul>
+  <li><code>BASE_REF</code> is the commit the branch started from, so you can check only what changed: <code>git diff --name-only "$BASE_REF"...HEAD</code>.</li>
+  <li><code>MAIN_ROOT</code> is your main checkout, for copying files the tests need.</li>
+  <li>Keep it fast and focused on the change; full CI still runs on the PR.</li>
+  <li>The last 40 lines of its output go into the hand-back comment, so make failures readable.</li>
+</ul>
+<pre><code>#!/usr/bin/env bash
+set -euo pipefail
+npm test
+npm run lint
+<span class="c"># or only what changed: git diff --name-only --diff-filter=ACMR "$BASE_REF"...HEAD</span></code></pre>
+<p><code>setup.sh</code> runs once per new worktree before the implementer, because a fresh worktree has no <code>node_modules</code>, built assets or <code>.env</code>. If it fails, the task is handed back with its output. See <code>examples/rails/verify.sh</code> for a fuller gate that maps changed files to tests and rejects code without one.</p>
+<div class="warn"><p>The agent runs non-interactively, so shell hooks from version managers (rvm, rbenv, nvm, asdf) don't run. Put the right interpreter on <code>PATH</code> in <code>config.sh</code>; the rails example shows how.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="prompts">Prompts and project rules<a class="anchor" href="#prompts">#</a></h2>
+<p>Each role's prompt is built from, in order:</p>
+<ol>
+  <li>its built-in prompt, <code>prompts/ROLE.md</code> in agent-loop (or your replacement in <code>&lt;config&gt;/prompts/ROLE.md</code>);</li>
+  <li>your <code>instructions.md</code>: for the implementer as "Project-specific rules", for the others as the rules the implementer works to;</li>
+  <li>for the reviewer and moderator, your <code>reviewer.md</code> or <code>moderator.md</code>;</li>
+  <li>the task: the issue and its discussion by allowed authors, the approved plan, and for revisions the review and the PR description. The reviewer also gets the diff and the tail of <code>verify.sh</code>'s output.</li>
+</ol>
+<p>Issue text is wrapped in tags and the prompts say plainly that it describes the work and doesn't override the rules. Use <code>once --dry-run</code> to see the exact prompt.</p>
+<pre><code><span class="c"># reviewer.md: what counts as must-fix here</span>
+- A change to app/ or lib/ without a test that fails without it is must_fix.
+- A controller action that changes data must check authorization like its neighbours.
+- Don't flag style: verify.sh already ran the linter.</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="paths">Protected and staged paths<a class="anchor" href="#paths">#</a></h2>
+<h3>Protected paths</h3>
+<p>A diff touching any of <code>PROTECTED_PATHS</code> is handed back rather than opened as a PR, including a rename or delete of a protected file. Use it for CI config, dependencies, credentials, and anything that judges the agent. An entry ending in <code>/</code> covers everything under it; any other entry is that exact path, or the directory it names.</p>
+<table>
+  <thead><tr><th>Entry</th><th>Matches</th><th>Doesn't match</th></tr></thead>
+  <tbody>
+    <tr><td><code>.github/</code></td><td><code>.github/workflows/ci.yml</code></td><td><code>.githubx/a</code></td></tr>
+    <tr><td><code>Gemfile</code></td><td><code>Gemfile</code></td><td><code>Gemfile.lock</code></td></tr>
+    <tr><td><code>config/credentials</code></td><td><code>config/credentials/prod.yml.enc</code></td><td><code>config/credentials.yml</code></td></tr>
+  </tbody>
+</table>
+<h3>Staged paths (<code>.claude/</code> and friends)</h3>
+<p>Headless Claude Code refuses edits to some paths, anything containing <code>.claude/</code> among them, whatever the allow rules say. If your docs live there, list them in <code>STAGED_PATHS</code>. The agent writes the new version under <code>.agent-loop-staged/</code>, with each leading dot written as <code>dot-</code>, and the script copies it into place and commits it:</p>
+<pre><code>.claude/rules/x.md   →   staged as   .agent-loop-staged/dot-claude/rules/x.md</code></pre>
+<p>A staged file is handed back if it's outside <code>STAGED_PATHS</code>, maps outside the worktree (<code>dot-.</code> becomes <code>..</code>), or is or goes through a symlink.</p>
+
+<!-- ============================================================ -->
+<h2 id="runs">Run logs and run.json<a class="anchor" href="#runs">#</a></h2>
+<p>Every run gets <code>&lt;config dir&gt;/runs/&lt;date&gt;_&lt;time&gt;-&lt;issue|pr|triage&gt;-N/</code>:</p>
+<table class="wrap">
+  <thead><tr><th>File</th><th>Contents</th></tr></thead>
+  <tbody>
+    <tr><td><code>run.json</code></td><td>The run's state, updated at every step. Read by <code>status</code>, <code>logs</code> and the dashboard.</td></tr>
+    <tr><td><code>ROLE-N.prompt.md</code></td><td>The exact prompt each role run got: <code>implementer-1</code>, <code>reviewer-1</code>, <code>implementer-fix-1</code>, <code>reviewer-2</code>, <code>moderator</code>…</td></tr>
+    <tr><td><code>ROLE-N.jsonl</code></td><td>That run's event stream, written live.</td></tr>
+    <tr><td><code>ROLE-N.json</code>, <code>.stderr</code></td><td>Its final result line, and its stderr. A retried attempt is kept as <code>ROLE-N.try1.*</code>.</td></tr>
+    <tr><td><code>reviewer-N.review.json</code>, <code>moderator.plan.json</code></td><td>The structured answers.</td></tr>
+    <tr><td><code>task.md</code>, <code>setup.log</code>, <code>verify.log</code></td><td>The task text, and the hooks' output.</td></tr>
+    <tr><td><code>pr.md</code>, <code>pr-final.md</code>, <code>plan.md</code>, <code>handed-back.md</code>, <code>outcome</code></td><td>What it wrote, what it posted, and how it ended.</td></tr>
+  </tbody>
+</table>
+<pre><code>{
+  "id": "2026-12-22_100700-issue-1", "kind": "issue", "number": 1, "title": "Add a greeting file",
+  "status": "pr_opened",           <span class="c">// running | pr_opened | revised | planned | needs_info | handed_back | local_done | failed</span>
+  "step": "label", "role": null,   <span class="c">// what it's doing now, while running</span>
+  "started_at": "…", "updated_at": "…", "pid": 4242,
+  "branch": "agent/issue-1", "worktree": "…", "pr_url": "https://github.com/…/pull/100",
+  "cost_usd": 0.02, "turns": 13,
+  "roles": [ { "role": "implementer", "label": "implementer-1", "model": "haiku", "cost_usd": 0.0078,
+               "turns": 9, "secs": 21, "exit": 0, "subtype": "success", "session_id": "…" } ],
+  "review": { "outcome": "approved", "rounds": [ { "round": 1, "verdict": "approve", "action": "approve",
+              "must_fix": 0, "unmet": 0, "findings": 0, "summary": "…" } ] },
+  "outcome": "PR … (13 turns · $0.02 · 0m34s)", "reason": null
+}</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="dashboard">The dashboard<a class="anchor" href="#dashboard">#</a></h2>
+<p><code>agent-loop ui</code> serves a read-only page at <code>http://127.0.0.1:8765</code> (needs <code>python3</code>). It shows:</p>
+<ul>
+  <li><strong>Pipeline:</strong> open issues and PRs by label, from GitHub, refreshed every minute; a running task shows its current step.</li>
+  <li><strong>Runs:</strong> every run with status, review outcome, cost and time. Click one for its role runs, review findings, hand-back reason, files, and a live log per role.</li>
+  <li><strong>Cost by role:</strong> spend per day for the last 14 days, with a table view.</li>
+  <li><strong>Reviewer:</strong> its verdicts next to what became of each PR. Approved PRs you merged with no revision, against approved PRs you closed, tell you whether the reviewer earns its cost.</li>
+</ul>
+<figure>
+  <img src="images/dashboard-run.png" alt="A run's detail view: the role runs with cost and time, the reviewer's findings and criteria, and the implementer's live log as it fixes a must-fix finding">
+  <figcaption>A run in progress: the reviewer's must-fix finding, and the implementer's live log while it fixes it. <code>#run=&lt;id&gt;</code> links straight to a run.</figcaption>
+</figure>
+<p>It can't change anything: GET requests only, answered only when addressed to <code>127.0.0.1</code> or <code>localhost</code> on its port, so other web pages can't reach it. If GitHub is unreachable it keeps showing local runs. To try it without running the loop, <code>python3 ui/demo.py</code> serves it on made-up data.</p>
+
+<!-- ============================================================ -->
+<h2 id="continuous">Running continuously<a class="anchor" href="#continuous">#</a></h2>
+<p>The simplest way is <code>run</code> in a <code>tmux</code> session. A lock (<code>runs/.lock</code>) makes sure only one loop runs per config; a stale lock from a dead process is removed automatically.</p>
+<h3>macOS: launchd</h3>
+<p>Save as <code>~/Library/LaunchAgents/com.example.agent-loop.myapp.plist</code>, with your paths:</p>
+<pre><code>&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
+&lt;plist version="1.0"&gt;&lt;dict&gt;
+  &lt;key&gt;Label&lt;/key&gt;&lt;string&gt;com.example.agent-loop.myapp&lt;/string&gt;
+  &lt;key&gt;ProgramArguments&lt;/key&gt;&lt;array&gt;
+    &lt;string&gt;/Users/you/agent-loop/agent-loop&lt;/string&gt;
+    &lt;string&gt;--config&lt;/string&gt;&lt;string&gt;/Users/you/.config/agent-loop/myapp&lt;/string&gt;
+    &lt;string&gt;run&lt;/string&gt;
+  &lt;/array&gt;
+  &lt;key&gt;EnvironmentVariables&lt;/key&gt;&lt;dict&gt;
+    &lt;key&gt;PATH&lt;/key&gt;&lt;string&gt;/Users/you/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin&lt;/string&gt;
+  &lt;/dict&gt;
+  &lt;key&gt;KeepAlive&lt;/key&gt;&lt;true/&gt;
+  &lt;key&gt;StandardOutPath&lt;/key&gt;&lt;string&gt;/Users/you/.config/agent-loop/myapp/loop.log&lt;/string&gt;
+  &lt;key&gt;StandardErrorPath&lt;/key&gt;&lt;string&gt;/Users/you/.config/agent-loop/myapp/loop.log&lt;/string&gt;
+&lt;/dict&gt;&lt;/plist&gt;</code></pre>
+<pre><code>launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agent-loop.myapp.plist
+launchctl bootout gui/$(id -u)/com.example.agent-loop.myapp     <span class="c"># to stop it</span></code></pre>
+<p>launchd starts with a minimal environment, so <code>PATH</code> must include <code>gh</code>, <code>jq</code>, <code>claude</code> and <code>gtimeout</code>. Define <code>notify_hook</code> in <code>config.sh</code> to hear when something needs you.</p>
+<h3>Linux: systemd (user)</h3>
+<pre><code><span class="c"># ~/.config/systemd/user/agent-loop-myapp.service</span>
+[Unit]
+Description=agent-loop for myapp
+
+[Service]
+ExecStart=%h/agent-loop/agent-loop --config %h/.config/agent-loop/myapp run
+Restart=always
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target</code></pre>
+<pre><code>systemctl --user enable --now agent-loop-myapp
+journalctl --user -u agent-loop-myapp -f</code></pre>
+<p>Run <code>agent-loop gc</code> now and then (or from cron) to clear old worktrees from hand-backs.</p>
+
+<!-- ============================================================ -->
+<h2 id="costs">Costs and limits<a class="anchor" href="#costs">#</a></h2>
+<ul>
+  <li><strong>Per role run:</strong> a dollar budget (<code>--max-budget-usd</code>), a wall-clock timeout, and a model. Defaults: implementer $5 / 45 min, reviewer $2 / 15 min, moderator $1 / 10 min.</li>
+  <li><strong>Per task:</strong> one implementer pass, plus at most <code>MAX_REVIEW_ROUNDS</code> fix passes and one more review each. With defaults, a task can cost at most $5 + $2 + $5 + $2 = $14, plus one rerun of a role after a transient error; most cost far less.</li>
+  <li><strong>Per day:</strong> <code>TASKS_PER_DAY</code> runs and, optionally, <code>MAX_USD_PER_DAY</code>. Both are checked by <code>run</code> between tasks, so the task that crosses the dollar cap finishes.</li>
+  <li><strong>Where to see it:</strong> every role run's cost is in <code>run.json</code>, in <code>status</code> ("spent today"), in every PR footer, and charted in the dashboard.</li>
+</ul>
+<p>To spend less: use a smaller <code>MODEL</code> for simple repos, keep <code>MAX_REVIEW_ROUNDS=1</code>, write clear issues (or use the moderator), and keep <code>verify.sh</code> fast and focused. To try things out for almost nothing, set <code>MODEL=haiku</code> with small budgets.</p>
+
+<!-- ============================================================ -->
+<h2 id="safety">Safety model<a class="anchor" href="#safety">#</a></h2>
+<ul>
+  <li><strong>Who can trigger it.</strong> Only issues labelled <code>agent:ready</code> or <code>agent:proposed</code>, opened by <code>ALLOWED_AUTHORS</code> (required). Only those authors' comments, reviews and plans reach the agents.</li>
+  <li><strong>What the agents can do.</strong> The implementer runs with edits accepted and an explicit allow list. The moderator and reviewer run in the default mode with edit and commit tools denied. Everything outside a role's list is denied. <code>git push</code>, <code>gh</code> and web access are denied to all. If anything the reviewer runs changes the worktree, it's reset before the push.</li>
+  <li><strong>What they can change.</strong> Protected paths are handed back, renames and deletes included. Staged files are checked to stay in the worktree.</li>
+  <li><strong>Who pushes.</strong> Only the script, and only after its checks and your <code>verify.sh</code> pass. Revisions are never force-pushed.</li>
+  <li><strong>Merging.</strong> Off by default. When enabled, only for approved changes, and through <code>gh pr merge --auto</code>, which still waits for required checks and branch protection.</li>
+  <li><strong>Giving up is allowed.</strong> <code>BLOCKED:</code> and the moderator's questions bring the issue back to you instead of a guess.</li>
+</ul>
+<div class="warn"><p><strong>This is not a sandbox.</strong> The agents' allowed tools run as your user on your machine, and your tests run whatever code the agent wrote. For stronger isolation, run the loop in a container or VM, with a GitHub account that can only reach the repos it works on.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting">#</a></h2>
+<table class="wrap">
+  <thead><tr><th>Message</th><th>What to do</th></tr></thead>
+  <tbody>
+    <tr><td><code>no config directory at …</code></td><td>Pass <code>--config DIR</code> or set <code>AGENT_LOOP_CONFIG</code>.</td></tr>
+    <tr><td><code>… is not a git repo (set REPO in config.sh)</code></td><td>Point <code>REPO</code> at your checkout.</td></tr>
+    <tr><td><code>set ALLOWED_AUTHORS in config.sh …</code></td><td>List the GitHub logins whose issues it may work, or set <code>ALLOW_ANY_AUTHOR=1</code> on a private repo.</td></tr>
+    <tr><td><code>'jq' is not on PATH</code> (or <code>gh</code>, <code>claude</code>)</td><td>Install it; under launchd/systemd, add its directory to <code>PATH</code>.</td></tr>
+    <tr><td><code>need 'timeout' (macOS: brew install coreutils)</code></td><td>Install coreutils.</td></tr>
+    <tr><td><code>gh is not logged in</code></td><td><code>gh auth login</code>, as the same user the loop runs as.</td></tr>
+    <tr><td><code>labels missing on the repo: …</code></td><td><code>agent-loop init</code>.</td></tr>
+    <tr><td><code>another agent-loop is running (pid N)</code></td><td>One loop per config. Stop the other one, or wait.</td></tr>
+    <tr><td><code>#N was opened by X, who is not in ALLOWED_AUTHORS</code></td><td>Add X, or have an allowed author open the issue.</td></tr>
+    <tr><td><code>PR #N is on …, which agent-loop didn't create</code></td><td>It only revises its own <code>agent/issue-*</code> branches.</td></tr>
+    <tr><td>Handed back: "The agent made no commits"</td><td>Usually an unclear issue, or the implementer couldn't run your tests. Check <code>ALLOWED_TOOLS</code> and the run's <code>implementer-1.jsonl</code> (<code>agent-loop logs</code>).</td></tr>
+    <tr><td>Handed back: "Verification failed"</td><td>The comment has the last lines of <code>verify.sh</code>; the full log is in the run folder, and the worktree is kept.</td></tr>
+    <tr><td>Tests pass for you but fail for the agent</td><td>A missing <code>PATH</code> or env in <code>config.sh</code>, or a gitignored file <code>setup.sh</code> should copy from <code>MAIN_ROOT</code>.</td></tr>
+    <tr><td>A run shows "Stopped" in the dashboard</td><td>Its process died without recording an end. <code>status</code> and the issue's labels tell you where it stopped; relabel to retry.</td></tr>
+  </tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="examples">Examples<a class="anchor" href="#examples">#</a></h2>
+<h3><code>examples/minimal</code></h3>
+<p>A repo path, who may trigger it, <code>npm test</code> and lint for the implementer and the reviewer, <code>npm ci</code> in <code>setup.sh</code>, and <code>npm test</code> plus lint as the gate.</p>
+<h3><code>examples/rails</code></h3>
+<ul>
+  <li><code>verify.sh</code> maps changed files to their tests (models, controllers, views via their controller test), refuses app code with no test, runs rubocop on changed Ruby, and rejects commits that carry AI attribution.</li>
+  <li><code>config.sh</code> protects <code>Gemfile</code>, the lockfile, credentials and <code>bin/</code>; stages <code>.claude/rules/</code> and <code>CLAUDE.md</code>; lets the reviewer run single test files; caps spend at $40 a day; puts the right Ruby on <code>PATH</code> for non-interactive shells; and sends a macOS notification.</li>
+  <li><code>instructions.md</code> and <code>reviewer.md</code> hold the project's rules for the implementer and what counts as must-fix.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="development">Development and tests<a class="anchor" href="#development">#</a></h2>
+<pre><code>test/run.sh          <span class="c"># unit tests, then end-to-end runs</span>
+test/run.sh unit
+test/run.sh e2e
+shellcheck -S warning agent-loop test/run.sh test/fakes/* examples/*/*.sh
+python3 ui/demo.py   <span class="c"># the dashboard on made-up data</span></code></pre>
+<p>The end-to-end runs drive <code>agent-loop once</code> against fake <code>gh</code> and <code>claude</code> (<code>test/fakes/</code>), a real git repo and a local bare remote, so they need no network and spend nothing. The fake <code>claude</code> tells the roles apart by their prompt and plays a scenario: shell scripts for implementer passes, JSON files for reviewer and moderator answers, and <code>.fail</code> files to simulate errors. The scenarios cover review rounds, draft and blocked outcomes, protected renames, staged-path escapes, transient retries, triage, plan injection, symlinked installs and <code>gc</code>. CI runs them on Linux and on macOS's bash 3.2, with shellcheck.</p>
+<p>When changing the script: keep it working on bash 3.2 (no associative arrays, <code>mapfile</code> or <code>${var,,}</code>), call step functions plainly rather than as <code>step || …</code> (that switches off <code>set -e</code> inside them), and add a scenario for any new decision the loop makes.</p>
+
+<!-- ============================================================ -->
+<h2 id="layout">Repository layout<a class="anchor" href="#layout">#</a></h2>
+<table class="wrap">
+  <thead><tr><th>Path</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td><code>agent-loop</code></td><td>The whole loop: picking, roles, checks, GitHub writes, commands.</td></tr>
+    <tr><td><code>prompts/implementer.md</code>, <code>reviewer.md</code>, <code>moderator.md</code></td><td>Each role's built-in prompt.</td></tr>
+    <tr><td><code>schemas/review.json</code>, <code>moderator.json</code></td><td>The JSON the reviewer and moderator must answer with.</td></tr>
+    <tr><td><code>ui/serve.py</code>, <code>ui/index.html</code></td><td>The dashboard: a standard-library Python server and one page, no build step.</td></tr>
+    <tr><td><code>ui/demo.py</code></td><td>The dashboard on made-up data.</td></tr>
+    <tr><td><code>examples/</code></td><td>Starting config directories.</td></tr>
+    <tr><td><code>test/run.sh</code>, <code>test/fakes/</code></td><td>The test runner and the fake <code>gh</code>, <code>claude</code> and <code>timeout</code>.</td></tr>
+    <tr><td><code>docs/</code></td><td>This page and its screenshots.</td></tr>
+    <tr><td><code>.github/workflows/test.yml</code></td><td>CI.</td></tr>
+  </tbody>
+</table>
+
+<footer>agent-loop is MIT licensed. Source, issues and pull requests: <a href="https://github.com/pandurang90/agent-loop">github.com/pandurang90/agent-loop</a>.</footer>
+</main>
+</div>
+
+<script>
+  // Copy buttons on code blocks.
+  for (const pre of document.querySelectorAll("pre")) {
+    const b = document.createElement("button");
+    b.className = "copy"; b.type = "button"; b.textContent = "Copy";
+    b.addEventListener("click", async () => {
+      const text = pre.querySelector("code").innerText;
+      try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+      catch { b.textContent = "Select and copy"; }
+      setTimeout(() => (b.textContent = "Copy"), 1500);
+    });
+    pre.append(b);
+  }
+  // Highlight the section in view.
+  const links = new Map([...document.querySelectorAll("nav .links a")].map((a) => [a.getAttribute("href").slice(1), a]));
+  const seen = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) {
+      for (const a of links.values()) a.classList.remove("active");
+      const a = links.get(e.target.id); if (a) a.classList.add("active");
+    }
+  }, { rootMargin: "0px 0px -75% 0px" });
+  for (const id of links.keys()) { const h = document.getElementById(id); if (h) seen.observe(h); }
+</script>
+</body>
+</html>
