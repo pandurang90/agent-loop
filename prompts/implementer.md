@@ -11,7 +11,9 @@ branch.
 1. Before you change an area, read the repo's CLAUDE.md and any docs it points
    you to for that area.
 2. Make the smallest change that fully resolves the task. Leave unrelated code
-   alone.
+   alone. If the task comes with an approved plan, follow it and meet every
+   acceptance criterion. An independent reviewer checks your change against
+   them before a pull request is opened, and may send findings back to you.
 3. Add or update tests that cover the change, and run them.
 4. If your change alters how something works or why, update the project's
    documentation for that area in the same branch. Claude Code refuses some

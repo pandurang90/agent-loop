@@ -1,56 +1,61 @@
 #!/usr/bin/env bash
 # agent-loop: pick a labelled GitHub issue, have Claude Code work it in an
-# isolated git worktree, re-run verification itself, and open a pull request.
-# Label that PR agent:revise after reviewing it, and the loop addresses your
-# review comments with new commits on the same branch.
+# isolated git worktree, re-run verification itself, have an independent
+# reviewer read the change, and open a pull request. Label that PR
+# agent:revise after reviewing it, and the loop addresses your review comments
+# with new commits on the same branch. Label an issue agent:proposed instead,
+# and a moderator writes a plan with acceptance criteria for you to approve.
 #
 #   agent-loop [--config DIR] init                    create the labels on GitHub
-#   agent-loop [--config DIR] once [--issue N | --pr N] [--local] [--dry-run]
+#   agent-loop [--config DIR] once [--issue N | --pr N | --triage N] [--local] [--dry-run]
 #                                                     work one task, then exit
 #   agent-loop [--config DIR] run [--local]           poll and work tasks forever
 #   agent-loop [--config DIR] status                  queue, in-flight work, recent runs
-#   agent-loop [--config DIR] logs [RUN]              follow the agent live (latest run by default)
+#   agent-loop [--config DIR] logs [RUN]              follow the agents live (latest run by default)
+#   agent-loop [--config DIR] gc [--days N] [--dry-run]
+#                                                     remove worktrees left by old hand-backs
+#   agent-loop [--config DIR] ui [--port N]           local read-only dashboard on 127.0.0.1
 #
 #   --config DIR  the project's config directory. Defaults to $AGENT_LOOP_CONFIG,
 #                 then to .agent-loop/ in the current git repo
-#   --issue N     work this issue instead of picking one
+#   --issue N     implement this issue instead of picking one
 #   --pr N        revise this agent PR from its review comments instead of picking
+#   --triage N    have the moderator plan this issue instead of picking one
 #   --local       no GitHub writes: no labels, comments, push or PR; keeps the worktree
 #   --dry-run     print the task, branch and prompt that would be used, run nothing
 #
 # Picking order: PRs labelled agent:revise first, because an open review is
-# what blocks a merge, then the oldest issue labelled agent:ready.
+# what blocks a merge, then the oldest issue labelled agent:ready, then the
+# oldest labelled agent:proposed.
 #
 # A config directory holds everything project-specific:
 #   config.sh        sourced settings: REPO=<path to the checkout>, plus any
 #                    of the defaults below
-#   setup.sh         run in each fresh worktree before the agent starts
-#   verify.sh        the gate run after the agent finishes; non-zero hands the task back
-#   instructions.md  extra rules appended to the agent's prompt
+#   setup.sh         run in each fresh worktree before the implementer starts
+#   verify.sh        the gate run after each implementer pass; non-zero hands the task back
+#   instructions.md  project rules appended to every role's prompt
+#   reviewer.md      optional extra notes for the reviewer only
+#   moderator.md     optional extra notes for the moderator only
+#   prompts/ROLE.md  optional replacement for a role's built-in prompt
 # Run logs go to <config dir>/runs/. Worktrees go next to the repo, never inside it.
 #
-# Exit codes for `once`: 0 PR opened or updated (or local run finished),
-# 1 handed back or failed, 3 nothing to do.
+# Exit codes for `once`: 0 PR opened or updated, plan written, or local run
+# finished; 1 handed back or failed; 3 nothing to do.
 set -euo pipefail
 
 ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SELF="$ENGINE_DIR/$(basename "${BASH_SOURCE[0]}")"
 PR_BODY_FILE=".agent-loop-pr.md"
 STAGE_DIR=".agent-loop-staged"
-
-if [ "${1:-}" = --config ]; then AGENT_LOOP_CONFIG=${2:?--config needs a directory}; shift 2; fi
-CONF_DIR=${AGENT_LOOP_CONFIG:-"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agent-loop"}
-[ -d "$CONF_DIR" ] || { echo "agent-loop: no config directory at $CONF_DIR (pass --config DIR)" >&2; exit 2; }
-CONF_DIR=$(cd "$CONF_DIR" && pwd)
-export AGENT_LOOP_CONFIG="$CONF_DIR"   # so `run` hands it to its `once` children
-RUNS_DIR="$CONF_DIR/runs"
-LOCK_DIR="$RUNS_DIR/.lock"
+PLAN_MARKER="<!-- agent-loop:plan -->"
 
 # ---- defaults; override any of these in <config dir>/config.sh ----
 REPO=""                       # path to the checkout; empty = the current git repo
 REMOTE=origin
 BASE_BRANCH=main
 BRANCH_PREFIX=agent/issue-
+LABEL_PROPOSED=agent:proposed
+LABEL_PLANNED=agent:planned
 LABEL_READY=agent:ready
 LABEL_WORKING=agent:working
 LABEL_PR=agent:pr-open
@@ -58,49 +63,92 @@ LABEL_FAILED=agent:needs-human
 LABEL_AUTOMERGE=agent:auto-merge
 LABEL_REVISE=agent:revise
 # Space-separated GitHub logins. Only their issues are picked up and only their
-# comments and reviews are shown to the agent. Empty means anyone who can apply
-# the label.
+# comments and reviews are shown to the agents. Required: issue text is input to
+# an agent that writes code. Set ALLOW_ANY_AUTHOR=1 to trust anyone who can
+# apply the labels, for example on a private repo.
 ALLOWED_AUTHORS=""
+ALLOW_ANY_AUTHOR=0
 MERGE_POLICY=never            # never | label (issue carries LABEL_AUTOMERGE) | always
 MERGE_METHOD=squash           # squash | merge | rebase
+POLL_SECONDS=300
+TASKS_PER_DAY=10              # runs a day, all roles' runs counted together
+MAX_USD_PER_DAY=""            # empty = no daily dollar cap; checked between tasks by `run`
+TRANSIENT_RETRIES=1           # reruns of a role whose failure looks transient (overloaded, network)
+RETRY_WAIT_SECONDS=60
+GC_DAYS=7
+UI_PORT=8765
+
+# The implementer: writes the change, in a worktree, with edits accepted.
 MODEL=""                      # empty = Claude Code's default
-MAX_BUDGET_USD=5
+MAX_BUDGET_USD=5              # per implementer pass
 TASK_TIMEOUT_MIN=45
 VERIFY_TIMEOUT_MIN=30
-TASKS_PER_DAY=10
-POLL_SECONDS=300
 ALLOWED_TOOLS=(Read Grep Glob Edit Write
   "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
   "Bash(git add:*)" "Bash(git commit:*)" "Bash(git rm:*)" "Bash(git mv:*)")
 DISALLOWED_TOOLS=("Bash(git push:*)" "Bash(gh:*)" WebFetch WebSearch)
-# Path prefixes the agent may not change; a diff touching one is handed back.
+
+# The reviewer: a fresh session with read-only tools. It reads the diff against
+# the issue and its acceptance criteria. Must-fix findings go back to the
+# implementer's session, at most MAX_REVIEW_ROUNDS times.
+REVIEW=1                      # 0 = no automated review
+MAX_REVIEW_ROUNDS=1
+REVIEW_UNRESOLVED=draft       # draft (open the PR as a draft) | hand_back
+REVIEWER_MODEL=""             # empty = MODEL
+REVIEWER_BUDGET_USD=2
+REVIEWER_TIMEOUT_MIN=15
+REVIEW_DIFF_MAX_CHARS=120000
+REVIEWER_TOOLS=(Read Grep Glob
+  "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)")
+
+# The moderator: triages issues labelled agent:proposed with read-only tools,
+# and writes a plan and acceptance criteria, or asks its questions.
+MODERATOR_MODEL=""            # empty = MODEL
+MODERATOR_BUDGET_USD=1
+MODERATOR_TIMEOUT_MIN=10
+MODERATOR_TOOLS=(Read Grep Glob
+  "Bash(git log:*)" "Bash(git show:*)" "Bash(git grep:*)" "Bash(git ls-files:*)")
+AUTO_APPROVE_PLAN=0           # 1 = a ready plan goes straight to agent:ready
+
+# Denied to the read-only roles on top of DISALLOWED_TOOLS.
+READONLY_DISALLOWED=(Edit Write NotebookEdit
+  "Bash(git add:*)" "Bash(git commit:*)" "Bash(git rm:*)" "Bash(git mv:*)"
+  "Bash(git reset:*)" "Bash(git checkout:*)" "Bash(git switch:*)" "Bash(git stash:*)")
+
+# Paths the agent may not change; a diff touching one is handed back. An entry
+# ending in / covers everything under it. Any other entry is that exact path,
+# or everything under it if it names a directory.
 PROTECTED_PATHS=(.github/ .agent-loop/)
 # Claude Code refuses to let a headless agent edit some files (anything under
 # .claude/, for one), whatever the allow rules say. The agent writes the new
 # version under .agent-loop-staged/<path>, and the harness copies it into place
-# and commits it, but only for paths with one of these prefixes. Any path
-# containing .claude/ is refused, the staged copy included, so the agent writes
-# a leading dot as "dot-": .claude/rules/x.md is staged as dot-claude/rules/x.md.
+# and commits it, but only for paths matching one of these entries (same rules
+# as PROTECTED_PATHS). Any path containing .claude/ is refused, the staged copy
+# included, so the agent writes a leading dot as "dot-": .claude/rules/x.md is
+# staged as dot-claude/rules/x.md.
 STAGED_PATHS=()
 WORKTREE_ROOT=""              # empty = <repo's parent>/.agent-loop-worktrees/<repo name>
-
-if [ -f "$CONF_DIR/config.sh" ]; then . "$CONF_DIR/config.sh"; fi
-
-ROOT=$(git -C "${REPO:-.}" rev-parse --show-toplevel 2>/dev/null) \
-  || { echo "agent-loop: ${REPO:-the current directory} is not a git repo (set REPO in config.sh)" >&2; exit 2; }
-WORKTREE_ROOT=${WORKTREE_ROOT:-"$(dirname "$ROOT")/.agent-loop-worktrees/$(basename "$ROOT")"}
-cd "$ROOT"   # gh works out which GitHub repo it's talking to from the cwd
+# Define notify_hook TITLE MESSAGE in config.sh to hear about hand-backs, PRs
+# and plans, for example:
+#   notify_hook() { osascript -e "display notification \"$2\" with title \"$1\""; }
 
 # ---- helpers ----
 log() { printf '[agent-loop %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 truncate_text() { # $1 = max chars; stdin -> stdout
   awk -v max="$1" '{ s = s $0 "\n" } END { if (length(s) > max) s = substr(s, 1, max) "\n…(truncated)\n"; printf "%s", s }'
 }
 
 all_labels() {
-  printf '%s\n' "$LABEL_READY" "$LABEL_WORKING" "$LABEL_PR" "$LABEL_FAILED" "$LABEL_AUTOMERGE" "$LABEL_REVISE"
+  printf '%s\n' "$LABEL_PROPOSED" "$LABEL_PLANNED" "$LABEL_READY" "$LABEL_WORKING" \
+    "$LABEL_PR" "$LABEL_FAILED" "$LABEL_AUTOMERGE" "$LABEL_REVISE"
+}
+
+notify() { # title, message
+  if declare -F notify_hook >/dev/null; then notify_hook "$1" "$2" >/dev/null 2>&1 || true; fi
+  return 0
 }
 
 # Labels and comments go through the issues REST API, which treats issues and
@@ -121,6 +169,96 @@ comment() { # number, markdown body
   gh api "repos/{owner}/{repo}/issues/$1/comments" -f body="$2" >/dev/null
 }
 
+# ---- path rules ----
+# An entry ending in / matches everything under it. Any other entry matches
+# that exact path, or everything under it if it is a directory. Plain prefix
+# matching would let `CLAUDE.md` also cover `CLAUDE.md.bak/anything`.
+path_matches() { # entry, path
+  case "$1" in
+    */) case "$2" in "$1"*) return 0 ;; esac ;;
+    *) if [ "$2" = "$1" ]; then return 0; fi
+       case "$2" in "$1"/*) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+paths_matching() { # entries...; stdin: one path per line -> the paths that match any entry
+  local f p
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    for p in "$@"; do
+      if path_matches "$p" "$f"; then printf '%s\n' "$f"; break; fi
+    done
+  done
+  return 0
+}
+
+# The repo path a staged file stands for: a leading "dot-" in each component
+# becomes ".". Fails for anything that could resolve outside the worktree:
+# "dot-." becomes "..", so the check runs after the mapping.
+staged_target() { # staged path, relative to the staging dir
+  local f
+  f=$(printf '%s' "$1" | sed -E 's#(^|/)dot-#\1.#g')
+  case "$f" in '' | /*) return 1 ;; esac
+  case "/$f/" in */../* | */./* | *//*) return 1 ;; esac
+  printf '%s\n' "$f"
+}
+
+# ---- the run's state: <run dir>/run.json, read by `status` and `ui` ----
+RUN_DIR="" RUN_START=0
+state_init() { # kind, number, title
+  RUN_START=$(date +%s)
+  jq -n --arg id "$(basename "$RUN_DIR")" --arg kind "$1" --argjson n "$2" --arg title "$3" \
+        --arg now "$(now_iso)" --argjson pid $$ '
+    { id: $id, kind: $kind, number: $n, title: $title, status: "running",
+      step: "start", role: null, started_at: $now, updated_at: $now, pid: $pid,
+      branch: null, worktree: null, pr_url: null, outcome: null, reason: null,
+      cost_usd: 0, turns: 0, roles: [], review: { outcome: null, rounds: [] } }' \
+    > "$RUN_DIR/run.json"
+}
+state_update() { # jq filter, then any jq options (--arg name value, ...)
+  if [ -z "$RUN_DIR" ] || [ ! -f "$RUN_DIR/run.json" ]; then return 0; fi
+  local filter=$1; shift
+  jq "$@" --arg _now "$(now_iso)" "($filter) | .updated_at = \$_now" "$RUN_DIR/run.json" \
+    > "$RUN_DIR/.run.json.tmp" && mv "$RUN_DIR/.run.json.tmp" "$RUN_DIR/run.json"
+}
+set_step() { STEP=$1; state_update '.step = $s' --arg s "$1"; }
+set_outcome() { # status, one-line outcome
+  printf '%s\n' "$2" > "$RUN_DIR/outcome"
+  state_update '.status = $s | .outcome = $o | .role = null' --arg s "$1" --arg o "$2"
+}
+
+cost_today() { # dollars spent by today's runs
+  { cat "$RUNS_DIR/$(date +%F)"_*/run.json 2>/dev/null || true; } | jq -s 'map(.cost_usd // 0) | add // 0'
+}
+runs_today() {
+  { ls -d "$RUNS_DIR/$(date +%F)"_* 2>/dev/null || true; } | wc -l | tr -d ' '
+}
+over_daily_cap() { # sets CAP_REASON
+  if [ "$(runs_today)" -ge "$TASKS_PER_DAY" ]; then CAP_REASON="daily cap of $TASKS_PER_DAY runs reached"; return 0; fi
+  if [ -n "$MAX_USD_PER_DAY" ] &&
+     [ "$(jq -n --argjson a "$(cost_today)" --argjson b "$MAX_USD_PER_DAY" '$a >= $b')" = true ]; then
+    CAP_REASON="daily cap of \$$MAX_USD_PER_DAY reached"; return 0
+  fi
+  return 1
+}
+
+# ---- config, locking, picking ----
+load_config() { # $1 = config dir or ""
+  CONF_DIR=${1:-${AGENT_LOOP_CONFIG:-"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agent-loop"}}
+  [ -d "$CONF_DIR" ] || { echo "agent-loop: no config directory at $CONF_DIR (pass --config DIR)" >&2; exit 2; }
+  CONF_DIR=$(cd "$CONF_DIR" && pwd)
+  export AGENT_LOOP_CONFIG="$CONF_DIR"   # so `run` hands it to its `once` children
+  RUNS_DIR="$CONF_DIR/runs"
+  LOCK_DIR="$RUNS_DIR/.lock"
+  # shellcheck source=/dev/null
+  if [ -f "$CONF_DIR/config.sh" ]; then . "$CONF_DIR/config.sh"; fi
+  ROOT=$(git -C "${REPO:-.}" rev-parse --show-toplevel 2>/dev/null) \
+    || { echo "agent-loop: ${REPO:-the current directory} is not a git repo (set REPO in config.sh)" >&2; exit 2; }
+  WORKTREE_ROOT=${WORKTREE_ROOT:-"$(dirname "$ROOT")/.agent-loop-worktrees/$(basename "$ROOT")"}
+  cd "$ROOT"   # gh works out which GitHub repo it's talking to from the cwd
+}
+
 preflight() {
   local c
   for c in git gh jq claude; do
@@ -128,6 +266,9 @@ preflight() {
   done
   TIMEOUT_BIN=$(command -v timeout || command -v gtimeout || true)
   [ -n "$TIMEOUT_BIN" ] || die "need 'timeout' (macOS: brew install coreutils)"
+  if [ -z "$ALLOWED_AUTHORS" ] && [ "$ALLOW_ANY_AUTHOR" != 1 ]; then
+    die "set ALLOWED_AUTHORS in config.sh, or ALLOW_ANY_AUTHOR=1 if everyone who can label issues is trusted"
+  fi
   gh auth status >/dev/null 2>&1 || die "gh is not logged in (gh auth login)"
   # Check the labels before touching a task, so a missing one stops the loop
   # here instead of halfway through a claim.
@@ -135,7 +276,7 @@ preflight() {
     local have missing="" l
     have=$(gh label list --limit 200 --json name -q '.[].name')
     while IFS= read -r l; do
-      printf '%s\n' "$have" | grep -qxF -- "$l" || missing="$missing $l"
+      grep -qxF -- "$l" <<<"$have" || missing="$missing $l"
     done < <(all_labels)
     [ -z "$missing" ] || die "labels missing on the repo:$missing (run: agent-loop --config $CONF_DIR init)"
   fi
@@ -177,14 +318,18 @@ is_allowed_author() {
   return 1
 }
 
-pick_issue() {
-  gh issue list --label "$LABEL_READY" --state open --limit 100 \
-      --json number,author,createdAt,labels \
-    | jq -r --arg allowed "$ALLOWED_AUTHORS" --arg working "$LABEL_WORKING" '
-        ($allowed | split(" ") | map(select(. != ""))) as $a
-        | map(select(($a | length) == 0 or (.author.login as $l | $a | index($l))))
-        | map(select([.labels[].name] | index($working) | not))
-        | sort_by(.createdAt) | .[0].number // empty'
+# stdin: `gh issue list --json number,author,createdAt,labels` -> the oldest
+# one from an allowed author that nobody is working on.
+oldest_open_issue() {
+  jq -r --arg allowed "$ALLOWED_AUTHORS" --arg working "$LABEL_WORKING" '
+    ($allowed | split(" ") | map(select(. != ""))) as $a
+    | map(select(($a | length) == 0 or (.author.login as $l | $a | index($l))))
+    | map(select([.labels[].name] | index($working) | not))
+    | sort_by(.createdAt) | .[0].number // empty'
+}
+pick_issue() { # label
+  gh issue list --label "$1" --state open --limit 100 --json number,author,createdAt,labels \
+    | oldest_open_issue
 }
 
 # Only the loop's own branches: it must never push to a human's PR.
@@ -197,21 +342,27 @@ pick_pr() {
         | sort_by(.createdAt) | .[0].number // empty'
 }
 
-runs_today() {
-  { ls -d "$RUNS_DIR/$(date +%F)"_* 2>/dev/null || true; } | wc -l | tr -d ' '
-}
-
 # ---- the state of one task, read by the EXIT trap ----
-NUM="" KIND="" RUN_DIR="" WT="" STEP="" STATE=idle STATS="" RESULT=""
+NUM="" WT="" STEP="" STATE=idle STATS="" RESULT="" STRUCTURED="" SESSION_ID=""
+IMPL_SESSION="" ROLE_FAILED=0 ROLE_ERROR="" REVIEW_OUTCOME=off REVIEW_MD=""
+
+refresh_stats() {
+  local secs=$(( $(date +%s) - RUN_START ))
+  STATS="$(jq -r '"\(.turns) turns · $\(.cost_usd * 100 | round / 100)"' "$RUN_DIR/run.json") · $((secs / 60))m$((secs % 60))s"
+}
 
 hand_back() { # $1 = markdown explaining why
   STATE=handed_back
-  log "handing #$NUM back: $(printf '%s' "$1" | head -1)"
-  printf 'handed back: %s\n' "$(printf '%s' "$1" | head -1)" > "$RUN_DIR/outcome"
+  local first
+  first=$(printf '%s' "$1" | head -1)
+  log "handing #$NUM back: $first"
   printf '%s\n' "$1" > "$RUN_DIR/handed-back.md"
+  set_outcome handed_back "handed back: $first"
+  state_update '.reason = $r' --arg r "$1"
   relabel "$NUM" "$LABEL_WORKING" "$LABEL_FAILED"
   comment "$NUM" "$(printf '🤖 **agent-loop handed this back.**\n\n%s\n\n<sub>%s · run `%s` · worktree kept at `%s`</sub>' \
     "$1" "${STATS:-no stats}" "$(basename "$RUN_DIR")" "$WT")"
+  notify "agent-loop: #$NUM handed back" "$first"
 }
 
 on_exit() {
@@ -219,16 +370,25 @@ on_exit() {
   if [ "$STATE" = claimed ]; then
     hand_back "The run stopped unexpectedly during **$STEP** (exit $code). Logs are in \`$RUN_DIR\`." || true
   fi
+  if [ -n "$RUN_DIR" ] && [ -f "$RUN_DIR/run.json" ] &&
+     [ "$(jq -r .status "$RUN_DIR/run.json" 2>/dev/null)" = running ]; then
+    set_outcome failed "stopped during $STEP (exit $code)" || true
+  fi
   release_lock
 }
-trap on_exit EXIT
-trap 'exit 130' INT TERM
 
-prompt_header() {
-  cat "$ENGINE_DIR/prompt.md"
+# ---- prompts ----
+role_header() { # role
+  if [ -f "$CONF_DIR/prompts/$1.md" ]; then cat "$CONF_DIR/prompts/$1.md"
+  else cat "$ENGINE_DIR/prompts/$1.md"; fi
   if [ -f "$CONF_DIR/instructions.md" ]; then
-    printf '\n## Project-specific rules\n\n'
+    if [ "$1" = implementer ]; then printf '\n## Project-specific rules\n\n'
+    else printf '\n## Project-specific rules (the implementer works to these)\n\n'; fi
     cat "$CONF_DIR/instructions.md"
+  fi
+  if [ "$1" != implementer ] && [ -f "$CONF_DIR/$1.md" ]; then
+    printf '\n## Project notes for the %s\n\n' "$1"
+    cat "$CONF_DIR/$1.md"
   fi
 }
 
@@ -244,6 +404,24 @@ issue_section() { # $1 = issue json (title, url, body, comments)
   if [ -n "$comments" ]; then printf '\n### Discussion on the issue\n\n%s\n' "$comments"; fi
 }
 
+# The newest moderator plan on the issue, as you may have edited it. Only
+# comments by allowed authors count, so nobody else can plant a plan.
+plan_of() { # $1 = issue json -> the plan comment's body, or nothing
+  jq -r --arg allowed "$ALLOWED_AUTHORS" --arg m "$PLAN_MARKER" '
+    ($allowed | split(" ") | map(select(. != ""))) as $a
+    | [.comments[]
+       | select(($a | length) == 0 or (.author.login as $l | $a | index($l)))
+       | select(.body | contains($m))]
+    | last | .body // empty' <<<"$1"
+}
+
+plan_section() { # $1 = issue json
+  local plan
+  plan=$(plan_of "$1")
+  [ -n "$plan" ] || return 0
+  printf '\n### The approved plan\n\nA moderator wrote this plan and a human approved it. Meet every acceptance\ncriterion; the reviewer checks your change against them.\n\n<plan>\n%s\n</plan>\n' "$plan"
+}
+
 # ---- steps shared by new issues and PR revisions ----
 # Each step hands the task back and exits on failure. Call them plainly, never
 # as `step || ...`: bash switches off `set -e` inside a function called that
@@ -254,14 +432,16 @@ issue_section() { # $1 = issue json (title, url, body, comments)
 # the branch explicitly. Git refuses to check one branch out in two places, so
 # a branch you have checked out yourself, to review it say, would otherwise
 # block the loop.
-prepare_worktree() { # $1 = commit to start from
-  STEP=worktree
+prepare_worktree() { # $1 = commit to start from, $2 = 0 to skip setup.sh
+  set_step worktree
   if [ -d "$WT" ]; then git -C "$ROOT" worktree remove --force "$WT"; fi
   git -C "$ROOT" worktree prune
   mkdir -p "$WORKTREE_ROOT"
   git -C "$ROOT" worktree add -q --detach "$WT" "$1"
+  state_update '.worktree = $w' --arg w "$WT"
 
-  STEP=setup
+  if [ "${2:-1}" = 0 ]; then return 0; fi
+  set_step setup
   if [ -x "$CONF_DIR/setup.sh" ]; then
     log "setup"
     if ! (cd "$WT" && MAIN_ROOT="$ROOT" "$CONF_DIR/setup.sh") > "$RUN_DIR/setup.log" 2>&1; then
@@ -271,73 +451,153 @@ prepare_worktree() { # $1 = commit to start from
   fi
 }
 
-run_agent() { # runs $RUN_DIR/prompt.md in $WT; sets RESULT and STATS
-  STEP=agent
-  log "agent working (timeout ${TASK_TIMEOUT_MIN}m, budget \$${MAX_BUDGET_USD:-∞})"
-  # stream-json writes each step as it happens, so `agent-loop logs` can follow it.
-  local args=(-p --output-format stream-json --verbose --permission-mode acceptEdits)
-  if [ -n "$MODEL" ]; then args+=(--model "$MODEL"); fi
-  if [ -n "$MAX_BUDGET_USD" ]; then args+=(--max-budget-usd "$MAX_BUDGET_USD"); fi
-  args+=(--disallowedTools "${DISALLOWED_TOOLS[@]}" --allowedTools "${ALLOWED_TOOLS[@]}")
-  local started code=0
-  started=$(date +%s)
-  (cd "$WT" && "$TIMEOUT_BIN" "${TASK_TIMEOUT_MIN}m" claude "${args[@]}" < "$RUN_DIR/prompt.md") \
-    > "$RUN_DIR/claude.jsonl" 2> "$RUN_DIR/claude.stderr" || code=$?
-  jq -c 'select(.type == "result")' "$RUN_DIR/claude.jsonl" 2>/dev/null | tail -1 > "$RUN_DIR/claude.json" || true
+is_transient() { # $1 = path prefix of a role's logs
+  local subtype
+  subtype=$(jq -r '.subtype // ""' "$1.json" 2>/dev/null || true)
+  case "$subtype" in error_max_*) return 1 ;; esac
+  grep -qiE 'overloaded|rate.?limit|(^|[^0-9])(429|500|502|503|529)([^0-9]|$)|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|network error|internal server error' \
+    < <(tail -50 "$1.stderr"; jq -r '.result // ""' "$1.json" 2>/dev/null || true)
+}
 
-  local secs cost turns is_error subtype
+# Runs one role's Claude session in $WT, logging to <run dir>/LABEL.jsonl.
+# Sets RESULT, STRUCTURED (the JSON a schema asked for, or ""), SESSION_ID and
+# STATS. A failure hands the task back and exits, unless MODE is "soft": then
+# it sets ROLE_FAILED=1 and ROLE_ERROR and returns.
+run_role() { # role, label, prompt file, [schema file], [session to resume], [soft]
+  local role=$1 label=$2 prompt_file=$3 schema=${4:-} resume=${5:-} mode=${6:-}
+  local model budget timeout perm
+  local allowed=() disallowed=(${DISALLOWED_TOOLS[@]+"${DISALLOWED_TOOLS[@]}"})
+  case "$role" in
+    implementer)
+      model=$MODEL budget=$MAX_BUDGET_USD timeout=$TASK_TIMEOUT_MIN perm=acceptEdits
+      allowed=(${ALLOWED_TOOLS[@]+"${ALLOWED_TOOLS[@]}"}) ;;
+    reviewer)
+      model=${REVIEWER_MODEL:-$MODEL} budget=$REVIEWER_BUDGET_USD timeout=$REVIEWER_TIMEOUT_MIN perm=default
+      allowed=(${REVIEWER_TOOLS[@]+"${REVIEWER_TOOLS[@]}"})
+      disallowed+=(${READONLY_DISALLOWED[@]+"${READONLY_DISALLOWED[@]}"}) ;;
+    moderator)
+      model=${MODERATOR_MODEL:-$MODEL} budget=$MODERATOR_BUDGET_USD timeout=$MODERATOR_TIMEOUT_MIN perm=default
+      allowed=(${MODERATOR_TOOLS[@]+"${MODERATOR_TOOLS[@]}"})
+      disallowed+=(${READONLY_DISALLOWED[@]+"${READONLY_DISALLOWED[@]}"}) ;;
+    *) die "unknown role: $role" ;;
+  esac
+  ROLE_FAILED=0 ROLE_ERROR="" RESULT="" STRUCTURED="" SESSION_ID=""
+  set_step "$label"
+  state_update '.role = $r' --arg r "$role"
+  log "$label: working (timeout ${timeout}m, budget \$${budget:-∞})"
+
+  # stream-json writes each step as it happens, so `logs` and `ui` can follow it.
+  local args=(-p --output-format stream-json --verbose --permission-mode "$perm")
+  if [ -n "$model" ]; then args+=(--model "$model"); fi
+  if [ -n "$budget" ]; then args+=(--max-budget-usd "$budget"); fi
+  if [ -n "$schema" ]; then args+=(--json-schema "$(jq -c . "$schema")"); fi
+  if [ -n "$resume" ]; then args+=(--resume "$resume"); fi
+  if [ ${#disallowed[@]} -gt 0 ]; then args+=(--disallowedTools "${disallowed[@]}"); fi
+  if [ ${#allowed[@]} -gt 0 ]; then args+=(--allowedTools "${allowed[@]}"); fi
+
+  local out="$RUN_DIR/$label" attempt=0 code started secs cost turns is_error subtype f
+  while :; do
+    code=0
+    started=$(date +%s)
+    (cd "$WT" && "$TIMEOUT_BIN" "${timeout}m" claude "${args[@]}" < "$prompt_file") \
+      > "$out.jsonl" 2> "$out.stderr" || code=$?
+    jq -c 'select(.type == "result")' "$out.jsonl" 2>/dev/null | tail -1 > "$out.json" || true
+    is_error=$(jq -r '.is_error // false' "$out.json" 2>/dev/null || echo true)
+    if { [ "$code" != 0 ] || [ "$is_error" != false ]; } && [ "$code" != 124 ] &&
+       [ "$attempt" -lt "$TRANSIENT_RETRIES" ] && is_transient "$out"; then
+      attempt=$((attempt + 1))
+      for f in jsonl json stderr; do mv "$out.$f" "$out.try$attempt.$f"; done
+      log "$label: transient failure; retrying in ${RETRY_WAIT_SECONDS}s"
+      sleep "$RETRY_WAIT_SECONDS"
+      continue
+    fi
+    break
+  done
+
   secs=$(( $(date +%s) - started ))
-  RESULT=$(jq -r '.result // ""' "$RUN_DIR/claude.json" 2>/dev/null || true)
-  cost=$(jq -r '(.total_cost_usd // 0) * 100 | round / 100' "$RUN_DIR/claude.json" 2>/dev/null || echo "?")
-  turns=$(jq -r '.num_turns // "?"' "$RUN_DIR/claude.json" 2>/dev/null || echo "?")
-  is_error=$(jq -r '.is_error // false' "$RUN_DIR/claude.json" 2>/dev/null || echo true)
-  subtype=$(jq -r '.subtype // ""' "$RUN_DIR/claude.json" 2>/dev/null || true)
-  STATS="$turns turns · \$$cost · $((secs / 60))m$((secs % 60))s"
-  log "agent finished: $STATS (exit $code)"
+  RESULT=$(jq -r '.result // ""' "$out.json" 2>/dev/null || true)
+  STRUCTURED=$(jq -c '.structured_output // empty' "$out.json" 2>/dev/null || true)
+  SESSION_ID=$(jq -r '.session_id // ""' "$out.json" 2>/dev/null || true)
+  cost=$(jq -r '.total_cost_usd // 0' "$out.json" 2>/dev/null || echo 0)
+  turns=$(jq -r '.num_turns // 0' "$out.json" 2>/dev/null || echo 0)
+  subtype=$(jq -r '.subtype // ""' "$out.json" 2>/dev/null || true)
+  state_update '.cost_usd += $c | .turns += $t | .role = null
+      | .roles += [{ role: $role, "label": $lbl, model: $model, cost_usd: $c, turns: $t,
+                     secs: $s, exit: $x, subtype: $st, session_id: $sid, finished_at: $_now }]' \
+    --arg role "$role" --arg lbl "$label" --arg model "${model:-default}" --argjson c "${cost:-0}" \
+    --argjson t "${turns:-0}" --argjson s "$secs" --argjson x "$code" --arg st "$subtype" --arg sid "$SESSION_ID"
+  refresh_stats
+  log "$label: finished in ${secs}s, \$$cost (exit $code); run so far: $STATS"
 
+  local why=""
   if [ "$code" = 124 ]; then
-    hand_back "The agent timed out after $TASK_TIMEOUT_MIN minutes."; exit 1
+    why="The $role timed out after $timeout minutes."
+  elif [ "$code" != 0 ] || [ "$is_error" != false ]; then
+    why=$(printf 'The %s run failed (exit %s%s):\n\n```\n%s\n```' "$role" "$code" "${subtype:+, $subtype}" \
+      "$( { tail -20 "$out.stderr"; printf '%s' "$RESULT"; } | truncate_text 3000)")
+  elif [ -n "$schema" ] && [ -z "$STRUCTURED" ]; then
+    why="The $role finished without the structured answer it was asked for."
   fi
-  if [ "$code" != 0 ] || [ "$is_error" = true ]; then
-    hand_back "$(printf 'The agent run failed (exit %s%s):\n\n```\n%s\n```' "$code" "${subtype:+, $subtype}" \
-      "$( { tail -20 "$RUN_DIR/claude.stderr"; printf '%s' "$RESULT"; } | truncate_text 3000)")"
-    exit 1
+  if [ -n "$why" ]; then
+    if [ "$mode" = soft ]; then ROLE_FAILED=1 ROLE_ERROR=$why; return 0; fi
+    hand_back "$why"; exit 1
   fi
 }
 
 apply_staged() {
-  STEP=staged
+  set_step staged
   [ -d "$WT/$STAGE_DIR" ] || return 0
-  local staged f p ok applied=""
-  for staged in $(cd "$WT/$STAGE_DIR" && find . -type f | sed 's|^\./||'); do
-    f=$(printf '%s' "$staged" | sed -E 's#(^|/)dot-#\1.#g')
+  local staged f p ok dir real wt_real
+  local applied=()
+  wt_real=$(cd "$WT" && pwd -P)
+  if [ -n "$(find "$WT/$STAGE_DIR" ! -type f ! -type d -print 2>/dev/null | head -1)" ]; then
+    hand_back "The agent staged a symlink or special file. Only plain files can be staged."; exit 1
+  fi
+  while IFS= read -r -d '' staged; do
+    staged=${staged#./}
+    if ! f=$(staged_target "$staged"); then
+      hand_back "The agent staged \`$staged\`, which doesn't map to a plain path inside the repo."; exit 1
+    fi
     ok=0
     for p in ${STAGED_PATHS[@]+"${STAGED_PATHS[@]}"}; do
-      case "$f" in "$p"*) ok=1 ;; esac
+      if path_matches "$p" "$f"; then ok=1; fi
     done
     if [ "$ok" = 0 ]; then
       hand_back "The agent staged \`$f\`, which isn't under STAGED_PATHS."; exit 1
     fi
+    # A directory on the way could be a symlink the agent committed: check
+    # where the nearest existing one really is before writing through it.
+    dir=$(dirname "$f")
+    while [ "$dir" != . ] && [ ! -e "$WT/$dir" ]; do dir=$(dirname "$dir"); done
+    real=$(cd "$WT/$dir" && pwd -P)
+    case "$real/" in "$wt_real"/*) ;; *)
+      hand_back "The agent staged \`$f\`, which would be written outside the worktree."; exit 1 ;;
+    esac
+    if [ -L "$WT/$f" ]; then
+      hand_back "The agent staged \`$f\`, which is a symlink in the worktree."; exit 1
+    fi
     mkdir -p "$WT/$(dirname "$f")"
     cp "$WT/$STAGE_DIR/$staged" "$WT/$f"
-    applied="$applied $f"
-  done
-  rm -rf "$WT/$STAGE_DIR"
-  if [ -n "$applied" ] && [ -n "$(git -C "$WT" status --porcelain -- $applied)" ]; then
-    git -C "$WT" add -- $applied
-    git -C "$WT" commit -q -m "Update$(printf ' %s' $applied)"
-    log "applied staged files:$applied"
+    applied+=("$f")
+  done < <(cd "$WT/$STAGE_DIR" && find . -type f -print0)
+  rm -rf "${WT:?}/$STAGE_DIR"
+  if [ ${#applied[@]} -gt 0 ] && [ -n "$(git -C "$WT" status --porcelain -- "${applied[@]}")" ]; then
+    git -C "$WT" add -- "${applied[@]}"
+    git -C "$WT" commit -q -m "Update ${applied[*]}"
+    log "applied staged files: ${applied[*]}"
   fi
 }
 
-check_branch() { # $1 = commit this run started from, $2 = commit the branch started from
-  STEP=checks
+# $3 = 0 allows a pass with no new commits, as when the implementer disputes
+# every review finding.
+check_branch() { # $1 = commit this pass started from, $2 = commit the branch started from, [$3 = 1]
+  set_step checks
   cp "$WT/$PR_BODY_FILE" "$RUN_DIR/pr.md" 2>/dev/null || true
-  if [ -f "$RUN_DIR/pr.md" ] && head -1 "$RUN_DIR/pr.md" | grep -q '^BLOCKED:'; then
+  if [ -f "$RUN_DIR/pr.md" ] && grep -q '^BLOCKED:' < <(head -1 "$RUN_DIR/pr.md"); then
     hand_back "$(printf 'The agent stopped and needs a human:\n\n%s' "$(truncate_text 6000 < "$RUN_DIR/pr.md")")"
     exit 1
   fi
-  if [ "$(git -C "$WT" rev-list --count "$1..HEAD")" = 0 ]; then
+  if [ "${3:-1}" = 1 ] && [ "$(git -C "$WT" rev-list --count "$1..HEAD")" = 0 ]; then
     hand_back "$(printf 'The agent made no commits. Its last message:\n\n%s' "$(printf '%s' "$RESULT" | truncate_text 3000)")"
     exit 1
   fi
@@ -351,12 +611,11 @@ check_branch() { # $1 = commit this run started from, $2 = commit the branch sta
     hand_back "$(printf 'The agent left uncommitted changes:\n\n```\n%s\n```' "$(printf '%s' "$dirty" | truncate_text 2000)")"
     exit 1
   fi
-  local changed touched="" p
-  changed=$(git -C "$WT" diff --name-only "$2..HEAD")
-  for p in "${PROTECTED_PATHS[@]}"; do
-    touched="$touched$(printf '%s\n' "$changed" | awk -v p="$p" 'index($0, p) == 1')"$'\n'
-  done
-  touched=$(printf '%s' "$touched" | sed '/^$/d')
+  # --no-renames: with rename detection a moved file is listed only under its
+  # new name, so moving a protected file away would slip through.
+  local touched
+  touched=$(git -C "$WT" diff --name-only --no-renames "$2..HEAD" \
+    | paths_matching ${PROTECTED_PATHS[@]+"${PROTECTED_PATHS[@]}"})
   if [ -n "$touched" ]; then
     hand_back "$(printf 'The change touches protected paths, which need a human:\n\n```\n%s\n```' "$touched")"
     exit 1
@@ -364,7 +623,7 @@ check_branch() { # $1 = commit this run started from, $2 = commit the branch sta
 }
 
 run_verify() { # $1 = commit the branch started from, $2 = branch name
-  STEP=verify
+  set_step verify
   [ -x "$CONF_DIR/verify.sh" ] || return 0
   log "verifying"
   if ! (cd "$WT" && BASE_REF="$1" MAIN_ROOT="$ROOT" \
@@ -375,16 +634,147 @@ run_verify() { # $1 = commit the branch started from, $2 = branch name
   fi
 }
 
+# ---- the reviewer ----
+# What the harness does with a review. It goes by the findings, not by the
+# verdict word: any must-fix finding or unmet criterion means changes.
+review_action() { # $1 = review json, $2 = fix rounds done -> approve | fix | unresolved | block
+  jq -r --argjson fixes "$2" --argjson max "$MAX_REVIEW_ROUNDS" '
+    if .verdict == "block" then "block"
+    elif ([.findings[]? | select(.severity == "must_fix")] | length) == 0
+         and ([.criteria[]? | select(.met == false)] | length) == 0 then "approve"
+    elif $fixes < $max then "fix"
+    else "unresolved" end' <<<"$1"
+}
+
+review_md() { # $1 = review json, $2 = round -> markdown
+  jq -r --arg r "$2" '
+    def loc: if (.file // "") != "" then " `\(.file)\(if .line then ":\(.line)" else "" end)`" else "" end;
+    "**Review \($r): \(.verdict)**: \(.summary)\n\n"
+    + ([ (.criteria[]? | select(.met == false)
+          | "- ❌ criterion not met: \(.criterion)\(if (.note // "") != "" then ": \(.note)" else "" end)"),
+         (.findings[]? | "- **\(.severity)**\(loc): \(.body)") ] | join("\n"))
+    + "\n"' <<<"$1"
+}
+
+reviewer_prompt() { # $1 = commit the branch started from, $2 = commit to review from, $3 = earlier rounds (markdown)
+  local stat diff
+  role_header reviewer
+  printf '\n## What was asked\n\n'
+  cat "$RUN_DIR/task.md"
+  stat=$(git -C "$WT" diff --stat "$2..HEAD")
+  diff=$(git -C "$WT" diff "$2..HEAD" | truncate_text "$REVIEW_DIFF_MAX_CHARS")
+  printf '\n## The change to review\n\nThe worktree is at the change'"'"'s HEAD. Review `git diff %s..HEAD`.' "$2"
+  if [ "$1" != "$2" ]; then printf ' The pull request as a whole is `git diff %s..HEAD`.' "$1"; fi
+  printf '\n\n<diff-stat>\n%s\n</diff-stat>\n\n<diff>\n%s\n</diff>\n' "$stat" "$diff"
+  if [ -f "$RUN_DIR/verify.log" ]; then
+    printf '\n## verify.sh passed on this commit. Its last lines:\n\n<verify-log>\n%s\n</verify-log>\n' "$(tail -30 "$RUN_DIR/verify.log")"
+  fi
+  if [ -n "$3" ]; then
+    printf '\n## Earlier review rounds\n\nThe implementer has worked on these since. Check each must-fix point was\naddressed, or that its reasons for not changing it hold up.\n\n%s\n' "$3"
+    if [ -f "$RUN_DIR/pr.md" ]; then
+      printf '\nThe implementer'"'"'s notes:\n\n<implementer-notes>\n%s\n</implementer-notes>\n' "$(truncate_text 8000 < "$RUN_DIR/pr.md")"
+    fi
+  fi
+}
+
+fix_prompt() { # $1 = review json
+  cat <<EOF
+An independent reviewer read your change before any pull request was opened,
+and found problems that must be fixed first:
+
+<review>
+$(review_md "$1" "")
+</review>
+
+Fix every must_fix finding and every unmet criterion with **new commits on
+top**. Don't amend, rebase or squash. Consider the other findings, and fix
+them if it's cheap and clearly right. If you're sure a must_fix finding is
+wrong, leave the code and explain why in \`$PR_BODY_FILE\` under
+**Decisions made without asking**. Keep \`$PR_BODY_FILE\` up to date with
+what the branch now does, and leave the working tree clean.
+EOF
+}
+
+# After the implementer's commits pass check_branch and verify.sh, a reviewer
+# in a fresh session, with read-only tools, reads the diff. Must-fix findings go
+# back to the implementer's own session (it keeps its context, which is
+# cheaper), at most MAX_REVIEW_ROUNDS times, each fix re-checked and
+# re-verified. Sets REVIEW_OUTCOME: off | approved | unresolved | blocked |
+# unavailable, and REVIEW_MD for the PR body or the reply.
+review_loop() { # $1 = commit the branch started from, $2 = commit to review from, $3 = branch
+  local base=$1 from=$2 branch=$3 round=0 fixes=0 head action review history="" lead
+  REVIEW_OUTCOME=off REVIEW_MD=""
+  [ "$REVIEW" = 1 ] || return 0
+  while :; do
+    round=$((round + 1))
+    head=$(git -C "$WT" rev-parse HEAD)
+    reviewer_prompt "$base" "$from" "$history" > "$RUN_DIR/reviewer-$round.prompt.md"
+    run_role reviewer "reviewer-$round" "$RUN_DIR/reviewer-$round.prompt.md" \
+      "$ENGINE_DIR/schemas/review.json" "" soft
+    # The reviewer has no edit tools, but a test or formatter it runs might
+    # still touch files. What gets pushed is what it reviewed.
+    if [ "$(git -C "$WT" rev-parse HEAD)" != "$head" ] || ! git -C "$WT" diff --quiet HEAD; then
+      log "reviewer-$round changed the worktree; restoring $head"
+      git -C "$WT" reset -q --hard "$head"
+    fi
+    if [ "$ROLE_FAILED" = 1 ]; then
+      REVIEW_OUTCOME=unavailable
+      history="$history$(printf '**Review %s failed.** %s\n\n' "$round" "$(printf '%s' "$ROLE_ERROR" | head -1)")"
+      break
+    fi
+    review=$STRUCTURED
+    printf '%s\n' "$review" > "$RUN_DIR/reviewer-$round.review.json"
+    action=$(review_action "$review" "$fixes")
+    state_update '.review.rounds += [{ round: $r, verdict: $v.verdict, action: $a, summary: $v.summary,
+                    must_fix: ([$v.findings[]? | select(.severity == "must_fix")] | length),
+                    unmet: ([$v.criteria[]? | select(.met == false)] | length),
+                    findings: ($v.findings | length) }]' \
+      --argjson r "$round" --argjson v "$review" --arg a "$action"
+    history="$history$(review_md "$review" "$round")"$'\n\n'
+    log "reviewer-$round: $action"
+    case "$action" in
+      approve) REVIEW_OUTCOME=approved; break ;;
+      block) REVIEW_OUTCOME=blocked; break ;;
+      unresolved) REVIEW_OUTCOME=unresolved; break ;;
+    esac
+    fixes=$((fixes + 1))
+    fix_prompt "$review" > "$RUN_DIR/implementer-fix-$fixes.prompt.md"
+    head=$(git -C "$WT" rev-parse HEAD)
+    run_role implementer "implementer-fix-$fixes" "$RUN_DIR/implementer-fix-$fixes.prompt.md" "" "$IMPL_SESSION"
+    if [ -n "$SESSION_ID" ]; then IMPL_SESSION=$SESSION_ID; fi
+    apply_staged
+    check_branch "$head" "$base" 0
+    if [ "$(git -C "$WT" rev-list --count "$head..HEAD")" = 0 ]; then
+      history="$history$(printf '**The implementer made no changes after review %s.**\n\n' "$round")"
+      REVIEW_OUTCOME=unresolved
+      break
+    fi
+    run_verify "$base" "$branch"
+  done
+
+  case "$REVIEW_OUTCOME" in
+    approved)
+      if [ "$fixes" = 0 ]; then lead="✅ The reviewer approved this on the first pass."
+      else lead="✅ The reviewer approved this after $fixes fix round(s)."; fi ;;
+    blocked) lead="⛔ The reviewer thinks this change should not go ahead as it is." ;;
+    unresolved) lead="⚠️ The reviewer still has must-fix findings after $fixes fix round(s)." ;;
+    *) lead="⚠️ The automated review didn't finish, so nobody but you has reviewed this." ;;
+  esac
+  state_update '.review.outcome = $o' --arg o "$REVIEW_OUTCOME"
+  REVIEW_MD=$(printf '%s\n\n<details><summary>Automated review rounds</summary>\n\n%s\n</details>' "$lead" "$history")
+}
+
 finish_local() { # $1 = branch, $2 = commit to diff from
-  STATE=done
-  echo "local: verified on $1 ($STATS)" > "$RUN_DIR/outcome"
+  STATE="done"
+  set_outcome local_done "local: verified on $1, review ${REVIEW_OUTCOME} ($STATS)"
+  if [ -n "$REVIEW_MD" ]; then printf '%s\n' "$REVIEW_MD" > "$RUN_DIR/review.md"; fi
   log "done (local). Review with: git -C $WT log -p $2..HEAD  (branch it with: git -C $WT switch -c $1)"
 }
 
 # ---- task: a new issue ----
 work_issue() { # $1 = issue number, $2 = dry-run flag
-  NUM=$1 KIND=issue
-  local dry=$2 json title author state branch base_sha pr
+  NUM=$1
+  local dry=$2 json title author state branch base_sha pr task
   json=$(gh issue view "$NUM" --json number,title,body,author,url,state,labels,comments)
   title=$(jq -r .title <<<"$json")
   author=$(jq -r .author.login <<<"$json")
@@ -405,56 +795,74 @@ work_issue() { # $1 = issue number, $2 = dry-run flag
     return 1
   fi
 
-  local prompt
-  prompt=$(prompt_header
-    printf '\n## The task: issue #%s — %s\n\n%s\n\n' "$NUM" "$title" "$(jq -r .url <<<"$json")"
+  task=$(printf '## The task: issue #%s — %s\n\n%s\n' "$NUM" "$title" "$(jq -r .url <<<"$json")"
+    plan_section "$json"
+    printf '\n'
     issue_section "$json")
 
   if [ "$dry" = 1 ]; then
-    printf 'issue:    #%s  %s\nauthor:   %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n' \
-      "$NUM" "$title" "$author" "$branch" "$WT" "$prompt"
+    printf 'issue:    #%s  %s\nauthor:   %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n\n%s\n' \
+      "$NUM" "$title" "$author" "$branch" "$WT" "$(role_header implementer)" "$task"
     return 0
   fi
 
   RUN_DIR="$RUNS_DIR/$(date +%F_%H%M%S)-issue-$NUM"
   mkdir -p "$RUN_DIR"
-  printf '%s\n' "$prompt" > "$RUN_DIR/prompt.md"
+  state_init issue "$NUM" "$title"
+  state_update '.branch = $b' --arg b "$branch"
+  printf '%s\n' "$task" > "$RUN_DIR/task.md"
+  { role_header implementer; printf '\n'; printf '%s\n' "$task"; } > "$RUN_DIR/implementer-1.prompt.md"
   log "#$NUM $title → $RUN_DIR"
 
   STEP=claim STATE=claimed
+  set_step claim
   relabel "$NUM" "$LABEL_READY" "$LABEL_WORKING"
+  if [ "$LOCAL" = 0 ]; then relabel "$NUM" "$LABEL_PLANNED" ""; fi
 
   git -C "$ROOT" fetch -q "$REMOTE" "$BASE_BRANCH"
   base_sha=$(git -C "$ROOT" rev-parse "$REMOTE/$BASE_BRANCH")
   prepare_worktree "$base_sha"
-  run_agent
+  run_role implementer implementer-1 "$RUN_DIR/implementer-1.prompt.md"
+  IMPL_SESSION=$SESSION_ID
   apply_staged
   check_branch "$base_sha" "$base_sha"
   run_verify "$base_sha" "$branch"
+  review_loop "$base_sha" "$base_sha" "$branch"
+
+  if [ "$REVIEW_OUTCOME" = blocked ] ||
+     { [ "$REVIEW_OUTCOME" = unresolved ] && [ "$REVIEW_UNRESOLVED" = hand_back ]; }; then
+    hand_back "$REVIEW_MD"; exit 1
+  fi
   if [ "$LOCAL" = 1 ]; then finish_local "$branch" "$base_sha"; return 0; fi
 
-  STEP=push
+  set_step push
   git -C "$WT" push -q --force "$REMOTE" "HEAD:refs/heads/$branch"
 
-  STEP=pr
+  set_step pr
+  local draft=()
+  case "$REVIEW_OUTCOME" in unresolved | unavailable) draft=(--draft) ;; esac
   {
     if [ -s "$RUN_DIR/pr.md" ]; then cat "$RUN_DIR/pr.md"
     else git -C "$WT" log --reverse --format='- %s' "$base_sha..HEAD"; fi
+    if [ -n "$REVIEW_MD" ]; then printf '\n\n## Automated review\n\n%s' "$REVIEW_MD"; fi
     printf '\n\nCloses #%s\n\n---\n<sub>🤖 Opened by agent-loop · %s · run `%s` · review it, then label `%s` to have your comments addressed</sub>\n' \
       "$NUM" "$STATS" "$(basename "$RUN_DIR")" "$LABEL_REVISE"
   } > "$RUN_DIR/pr-final.md"
-  pr=$(gh pr create --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUN_DIR/pr-final.md")
-  log "opened $pr"
+  pr=$(gh pr create --base "$BASE_BRANCH" --head "$branch" --title "$title" \
+         --body-file "$RUN_DIR/pr-final.md" ${draft[@]+"${draft[@]}"})
+  state_update '.pr_url = $u' --arg u "$pr"
+  log "opened $pr${draft[*]:+ as a draft}"
 
-  STEP=label
+  set_step label
   relabel "$NUM" "$LABEL_WORKING" "$LABEL_PR"
-  STATE=done
+  STATE="done"
 
   local merge=0 merge_note=""
   case "$MERGE_POLICY" in
     always) merge=1 ;;
     label) if jq -e --arg l "$LABEL_AUTOMERGE" '[.labels[].name] | index($l)' <<<"$json" >/dev/null; then merge=1; fi ;;
   esac
+  case "$REVIEW_OUTCOME" in off | approved) ;; *) merge=0 ;; esac
   if [ "$merge" = 1 ]; then
     if gh pr merge "$pr" --auto "--$MERGE_METHOD" --delete-branch >/dev/null 2>"$RUN_DIR/merge.stderr"; then
       merge_note=" Auto-merge is on: it merges once required checks pass."
@@ -463,11 +871,89 @@ work_issue() { # $1 = issue number, $2 = dry-run flag
     fi
   fi
 
-  comment "$NUM" "$(printf '🤖 Opened %s (%s).%s\n\n<details><summary>Agent summary</summary>\n\n%s\n\n</details>' \
-    "$pr" "$STATS" "$merge_note" "$(printf '%s' "$RESULT" | truncate_text 3000)")"
-  echo "PR $pr ($STATS)" > "$RUN_DIR/outcome"
+  comment "$NUM" "$(printf '🤖 Opened %s%s (%s).%s\n\n<details><summary>Agent summary</summary>\n\n%s\n\n</details>' \
+    "$pr" "${draft[*]:+ as a draft}" "$STATS" "$merge_note" "$(printf '%s' "$RESULT" | truncate_text 3000)")"
+  set_outcome pr_opened "PR $pr${draft[*]:+ (draft)} ($STATS)"
+  notify "agent-loop: PR for #$NUM" "$title${draft[*]:+ (draft: review unresolved)}"
   git -C "$ROOT" worktree remove --force "$WT"
   log "done: $pr"
+}
+
+# ---- task: triage a proposed issue ----
+plan_comment() { # $1 = moderator json -> markdown
+  jq -r --arg m "$PLAN_MARKER" --arg ready "$LABEL_READY" '
+    def items(f): [f[]? | "- \(.)"] | join("\n");
+    "🤖 **agent-loop plan** · size \(.size // "?")\n\(.summary)\n\n" + $m + "\n\n"
+    + "### Plan\n\n" + ([.plan[]? ] | to_entries | map("\(.key + 1). \(.value)") | join("\n")) + "\n\n"
+    + "### Acceptance criteria\n\n" + ([.acceptance_criteria[]? | "- [ ] \(.)"] | join("\n")) + "\n\n"
+    + (if ((.files // []) | length) > 0 then "### Likely files\n\n" + items(.files) + "\n\n" else "" end)
+    + (if ((.risks // []) | length) > 0 then "### Risks\n\n" + items(.risks) + "\n\n" else "" end)
+    + "<sub>Edit this comment to change the plan; the implementer gets it as it stands. Label `\($ready)` to approve it.</sub>"' <<<"$1"
+}
+
+questions_comment() { # $1 = moderator json -> markdown
+  jq -r '
+    "🤖 **agent-loop triage: \(.verdict | gsub("_"; " "))**\n\n\(.summary)\n"
+    + (if ((.questions // []) | length) > 0 then "\n### Questions\n\n" + ([.questions[] | "- \(.)"] | join("\n")) + "\n" else "" end)
+    + (if ((.split // []) | length) > 0 then "\n### Suggested split\n\n"
+        + ([.split[] | "<details><summary>\(.title)</summary>\n\n\(.body)\n\n</details>"] | join("\n")) + "\n" else "" end)' <<<"$1"
+}
+
+work_triage() { # $1 = issue number, $2 = dry-run flag
+  NUM=$1
+  local dry=$2 json title author state task verdict base_sha
+  json=$(gh issue view "$NUM" --json number,title,body,author,url,state,labels,comments)
+  title=$(jq -r .title <<<"$json")
+  author=$(jq -r .author.login <<<"$json")
+  state=$(jq -r .state <<<"$json")
+  [ "$state" = OPEN ] || die "#$NUM is $state"
+  is_allowed_author "$author" || die "#$NUM was opened by $author, who is not in ALLOWED_AUTHORS"
+  WT="$WORKTREE_ROOT/triage-$NUM"
+
+  task=$(printf '## The issue: #%s — %s\n\n%s\n\n' "$NUM" "$title" "$(jq -r .url <<<"$json")"; issue_section "$json")
+  if [ "$dry" = 1 ]; then
+    printf 'triage:   #%s  %s\nauthor:   %s\nworktree: %s\n\n----- prompt -----\n%s\n\n%s\n' \
+      "$NUM" "$title" "$author" "$WT" "$(role_header moderator)" "$task"
+    return 0
+  fi
+
+  RUN_DIR="$RUNS_DIR/$(date +%F_%H%M%S)-triage-$NUM"
+  mkdir -p "$RUN_DIR"
+  state_init triage "$NUM" "$title"
+  printf '%s\n' "$task" > "$RUN_DIR/task.md"
+  { role_header moderator; printf '\n%s\n' "$task"; } > "$RUN_DIR/moderator.prompt.md"
+  log "#$NUM triage: $title → $RUN_DIR"
+
+  STEP=claim STATE=claimed
+  set_step claim
+  relabel "$NUM" "$LABEL_PROPOSED" "$LABEL_WORKING"
+  git -C "$ROOT" fetch -q "$REMOTE" "$BASE_BRANCH"
+  base_sha=$(git -C "$ROOT" rev-parse "$REMOTE/$BASE_BRANCH")
+  prepare_worktree "$base_sha" 0
+  run_role moderator moderator "$RUN_DIR/moderator.prompt.md" "$ENGINE_DIR/schemas/moderator.json"
+  printf '%s\n' "$STRUCTURED" > "$RUN_DIR/moderator.plan.json"
+  verdict=$(jq -r .verdict <<<"$STRUCTURED")
+  state_update '.plan = $p' --argjson p "$STRUCTURED"
+
+  set_step label
+  if [ "$verdict" = ready ]; then
+    plan_comment "$STRUCTURED" > "$RUN_DIR/plan.md"
+    comment "$NUM" "$(cat "$RUN_DIR/plan.md")"
+    if [ "$AUTO_APPROVE_PLAN" = 1 ]; then relabel "$NUM" "$LABEL_WORKING" "$LABEL_READY"
+    else relabel "$NUM" "$LABEL_WORKING" "$LABEL_PLANNED"; fi
+    STATE="done"
+    set_outcome planned "plan written ($STATS)"
+    notify "agent-loop: plan for #$NUM" "$title"
+  else
+    questions_comment "$STRUCTURED" > "$RUN_DIR/plan.md"
+    comment "$NUM" "$(cat "$RUN_DIR/plan.md")"
+    relabel "$NUM" "$LABEL_WORKING" "$LABEL_FAILED"
+    STATE="done"
+    set_outcome needs_info "triage: $verdict ($STATS)"
+    notify "agent-loop: #$NUM needs you" "triage: $verdict"
+  fi
+  git -C "$ROOT" worktree remove --force "$WT"
+  log "done: #$NUM $verdict"
 }
 
 # ---- task: revise one of the loop's own PRs from its review ----
@@ -482,7 +968,9 @@ PR_QUERY='query($owner: String!, $name: String!, $n: Int!) {
 
 # What the reviewer still wants: every unresolved review thread, plus review
 # summaries and PR comments newer than the loop's last reply. The loop's own
-# comments start with 🤖, which is how it finds that reply.
+# comments start with 🤖, which is how it finds that reply. The automated
+# reviewer's findings go in the PR body, never in threads, so they never come
+# back here as if you had written them.
 review_feedback() { # $1 = PR json
   jq -r --arg allowed "$ALLOWED_AUTHORS" '
     def ok($a): ($a | length) == 0 or (.author.login as $l | $a | index($l));
@@ -505,10 +993,9 @@ review_feedback() { # $1 = PR json
       ) | join("\n\n")' <<<"$1"
 }
 
-revise_prompt() { # $1 = PR json, $2 = review feedback, $3 = issue number, $4 = issue json or ""
+revise_task() { # $1 = PR json, $2 = review feedback, $3 = issue number, $4 = issue json or ""
   local json=$1 feedback=$2 issue_no=$3 issue_json=$4
-  prompt_header
-  printf '\n## The task: revise pull request #%s — %s\n\n%s\n\n' "$(jq -r .number <<<"$json")" "$(jq -r .title <<<"$json")" "$(jq -r .url <<<"$json")"
+  printf '## The task: revise pull request #%s — %s\n\n%s\n\n' "$(jq -r .number <<<"$json")" "$(jq -r .title <<<"$json")" "$(jq -r .url <<<"$json")"
   cat <<EOF
 You opened this pull request in an earlier run, and a reviewer has asked for
 changes. The branch is checked out with your earlier commits. Address the
@@ -534,14 +1021,16 @@ $(jq -r '.body // ""' <<<"$json")
 </pr-description>
 EOF
   if [ -n "$issue_json" ]; then
-    printf '\n### The original issue #%s — %s\n\n' "$issue_no" "$(jq -r .title <<<"$issue_json")"
+    printf '\n### The original issue #%s — %s\n' "$issue_no" "$(jq -r .title <<<"$issue_json")"
+    plan_section "$issue_json"
+    printf '\n'
     issue_section "$issue_json"
   fi
 }
 
 work_pr() { # $1 = PR number, $2 = dry-run flag
-  NUM=$1 KIND=pr
-  local dry=$2 json title branch issue_no issue_json="" feedback head_before merge_base
+  NUM=$1
+  local dry=$2 json title branch issue_no issue_json="" feedback head_before merge_base task
   json=$(gh api graphql -F owner='{owner}' -F name='{repo}' -F n="$NUM" -f query="$PR_QUERY" \
     -q .data.repository.pullRequest)
   title=$(jq -r .title <<<"$json")
@@ -567,21 +1056,24 @@ work_pr() { # $1 = PR number, $2 = dry-run flag
     *) issue_json=$(gh issue view "$issue_no" --json title,url,body,comments 2>/dev/null || true) ;;
   esac
 
-  local prompt
-  prompt=$(revise_prompt "$json" "$feedback" "$issue_no" "$issue_json")
+  task=$(revise_task "$json" "$feedback" "$issue_no" "$issue_json")
 
   if [ "$dry" = 1 ]; then
-    printf 'pr:       #%s  %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n' \
-      "$NUM" "$title" "$branch" "$WT" "$prompt"
+    printf 'pr:       #%s  %s\nbranch:   %s\nworktree: %s\n\n----- prompt -----\n%s\n\n%s\n' \
+      "$NUM" "$title" "$branch" "$WT" "$(role_header implementer)" "$task"
     return 0
   fi
 
   RUN_DIR="$RUNS_DIR/$(date +%F_%H%M%S)-pr-$NUM"
   mkdir -p "$RUN_DIR"
-  printf '%s\n' "$prompt" > "$RUN_DIR/prompt.md"
+  state_init pr "$NUM" "$title"
+  state_update '.branch = $b' --arg b "$branch"
+  printf '%s\n' "$task" > "$RUN_DIR/task.md"
+  { role_header implementer; printf '\n%s\n' "$task"; } > "$RUN_DIR/implementer-1.prompt.md"
   log "PR #$NUM revise: $title → $RUN_DIR"
 
   STEP=claim STATE=claimed
+  set_step claim
   relabel "$NUM" "$LABEL_REVISE" "$LABEL_WORKING"
 
   git -C "$ROOT" fetch -q "$REMOTE" "$BASE_BRANCH" "$branch"
@@ -589,13 +1081,19 @@ work_pr() { # $1 = PR number, $2 = dry-run flag
   head_before=$(git -C "$WT" rev-parse HEAD)
   merge_base=$(git -C "$WT" merge-base HEAD "$REMOTE/$BASE_BRANCH")
   rm -f "$WT/$PR_BODY_FILE"
-  run_agent
+  run_role implementer implementer-1 "$RUN_DIR/implementer-1.prompt.md"
+  IMPL_SESSION=$SESSION_ID
   apply_staged
   check_branch "$head_before" "$merge_base"
   run_verify "$merge_base" "$branch"
+  review_loop "$merge_base" "$head_before" "$branch"
+  if [ "$REVIEW_OUTCOME" = blocked ] ||
+     { [ "$REVIEW_OUTCOME" = unresolved ] && [ "$REVIEW_UNRESOLVED" = hand_back ]; }; then
+    hand_back "$REVIEW_MD"; exit 1
+  fi
   if [ "$LOCAL" = 1 ]; then finish_local "$branch" "$head_before"; return 0; fi
 
-  STEP=push
+  set_step push
   # Never forced: if someone pushed to the branch meanwhile, a human sorts it out.
   if ! git -C "$WT" push -q "$REMOTE" "HEAD:refs/heads/$branch" 2>"$RUN_DIR/push.stderr"; then
     hand_back "$(printf 'Pushing the revision was rejected; the branch probably moved while the agent worked:\n\n```\n%s\n```' \
@@ -603,27 +1101,30 @@ work_pr() { # $1 = PR number, $2 = dry-run flag
     return 1
   fi
 
-  STEP=label
+  set_step label
   relabel "$NUM" "$LABEL_WORKING" ""
-  STATE=done
+  STATE="done"
   local n reply
   n=$(git -C "$WT" rev-list --count "$head_before..HEAD")
   if [ -s "$RUN_DIR/pr.md" ]; then reply=$(truncate_text 8000 < "$RUN_DIR/pr.md")
   else reply=$(printf '%s' "$RESULT" | truncate_text 3000); fi
+  if [ -n "$REVIEW_MD" ]; then reply=$(printf '%s\n\n%s' "$reply" "$REVIEW_MD"); fi
   comment "$NUM" "$(printf '🤖 **Pushed %s commit(s) addressing the review** (%s).\n\n%s\n\n<sub>Resolve the threads you are happy with. To go another round, label `%s` again.</sub>' \
     "$n" "$STATS" "$reply" "$LABEL_REVISE")"
-  echo "revised PR #$NUM: $n commit(s) ($STATS)" > "$RUN_DIR/outcome"
+  set_outcome revised "revised PR #$NUM: $n commit(s) ($STATS)"
+  notify "agent-loop: PR #$NUM revised" "$n commit(s)"
   git -C "$ROOT" worktree remove --force "$WT"
   log "done: pushed $n commit(s) to PR #$NUM"
 }
 
 # ---- commands ----
 cmd_once() {
-  local issue="" pr="" dry=0
+  local issue="" pr="" triage="" dry=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --issue) issue=${2:?--issue needs a number}; shift 2 ;;
       --pr) pr=${2:?--pr needs a number}; shift 2 ;;
+      --triage) triage=${2:?--triage needs a number}; shift 2 ;;
       --local) LOCAL=1; shift ;;
       --dry-run) dry=1; shift ;;
       *) die "unknown option: $1" ;;
@@ -633,11 +1134,14 @@ cmd_once() {
   if [ "$dry" = 0 ]; then acquire_lock; fi
   if [ -n "$pr" ]; then work_pr "$pr" "$dry"; return; fi
   if [ -n "$issue" ]; then work_issue "$issue" "$dry"; return; fi
+  if [ -n "$triage" ]; then work_triage "$triage" "$dry"; return; fi
   pr=$(pick_pr)
   if [ -n "$pr" ]; then work_pr "$pr" "$dry"; return; fi
-  issue=$(pick_issue)
+  issue=$(pick_issue "$LABEL_READY")
   if [ -n "$issue" ]; then work_issue "$issue" "$dry"; return; fi
-  log "nothing labelled $LABEL_REVISE or $LABEL_READY"
+  triage=$(pick_issue "$LABEL_PROPOSED")
+  if [ -n "$triage" ]; then work_triage "$triage" "$dry"; return; fi
+  log "nothing labelled $LABEL_REVISE, $LABEL_READY or $LABEL_PROPOSED"
   exit 3
 }
 
@@ -645,12 +1149,13 @@ cmd_run() {
   case " $* " in *" --local "*) LOCAL=1 ;; esac
   preflight
   acquire_lock
-  log "watching for '$LABEL_REVISE' PRs and '$LABEL_READY' issues every ${POLL_SECONDS}s, at most $TASKS_PER_DAY tasks a day"
+  log "watching for '$LABEL_REVISE' PRs and '$LABEL_READY'/'$LABEL_PROPOSED' issues every ${POLL_SECONDS}s, at most $TASKS_PER_DAY runs${MAX_USD_PER_DAY:+ and \$$MAX_USD_PER_DAY} a day"
+  local code
   while :; do
-    if [ "$(runs_today)" -ge "$TASKS_PER_DAY" ]; then
-      log "daily cap of $TASKS_PER_DAY reached"; sleep "$POLL_SECONDS"; continue
+    if over_daily_cap; then
+      log "$CAP_REASON"; sleep "$POLL_SECONDS"; continue
     fi
-    local code=0
+    code=0
     "$SELF" once "$@" || code=$?
     case "$code" in
       0) ;;
@@ -666,9 +1171,11 @@ cmd_init() {
   local have
   have=$(gh label list --limit 200 --json name -q '.[].name')
   make_label() { # name colour description
-    if printf '%s\n' "$have" | grep -qxF -- "$1"; then echo "exists:  $1"
+    if grep -qxF -- "$1" <<<"$have"; then echo "exists:  $1"
     else gh label create "$1" --color "$2" --description "$3" >/dev/null && echo "created: $1"; fi
   }
+  make_label "$LABEL_PROPOSED"  bfdadc "Have agent-loop's moderator plan this"
+  make_label "$LABEL_PLANNED"   0e8a16 "agent-loop wrote a plan: label agent:ready to approve it"
   make_label "$LABEL_READY"     0e8a16 "Ready for agent-loop to pick up"
   make_label "$LABEL_WORKING"   fbca04 "agent-loop is working on this"
   make_label "$LABEL_PR"        1d76db "agent-loop opened a PR"
@@ -677,15 +1184,19 @@ cmd_init() {
   make_label "$LABEL_REVISE"    c5def5 "Reviewed: have agent-loop address the review comments"
 }
 
+run_status() { # run dir -> one line
+  if [ -f "$1/run.json" ]; then
+    jq -r '"\(.status)\(if .status == "running" then " · \(.step)" else "" end) · \(.outcome // .title)"' "$1/run.json"
+  else cat "$1/outcome" 2>/dev/null || echo '(running, or crashed)'; fi
+}
+
 cmd_logs() {
   local run=${1:-}
   if [ -z "$run" ]; then run=$(ls -1d "$RUNS_DIR"/20* 2>/dev/null | tail -1); fi
   case "$run" in /*) ;; *) [ -d "$run" ] || run="$RUNS_DIR/$run" ;; esac
-  [ -f "$run/claude.jsonl" ] || die "no agent log in ${run:-$RUNS_DIR} yet"
-  log "$(basename "$run")  ($(cat "$run/outcome" 2>/dev/null || echo 'in progress — Ctrl-C to stop following'))"
-  local follow=(cat)
-  if [ ! -f "$run/outcome" ]; then follow=(tail -n +1 -f); fi
-  "${follow[@]}" "$run/claude.jsonl" | jq -r --unbuffered '
+  [ -n "$(ls "$run"/*.jsonl 2>/dev/null)" ] || die "no agent log in ${run:-$RUNS_DIR} yet"
+  log "$(basename "$run")  ($(run_status "$run"))"
+  local render='
     if .type == "assistant" then
       .message.content[]
       | if .type == "text" then "💬 " + .text
@@ -699,6 +1210,40 @@ cmd_logs() {
       "🏁 " + .subtype + " · " + (.num_turns | tostring) + " turns · $"
         + ((.total_cost_usd // 0) * 100 | round / 100 | tostring)
     else empty end'
+  # Each role writes its own log, in order. Print each one, following the one
+  # being written until its role finishes, then move on to the next.
+  local shown="" f n total
+  while :; do
+    # shellcheck disable=SC2045 # run files have no spaces; ls -tr gives start order
+    for f in $(ls -1tr "$run"/*.jsonl 2>/dev/null); do
+      case " $shown " in *" $f "*) continue ;; esac
+      printf '\n── %s ──\n' "$(basename "$f" .jsonl)"
+      n=0
+      while :; do
+        total=$(wc -l < "$f" | tr -d ' ')
+        if [ "$total" -gt "$n" ]; then
+          sed -n "$((n + 1)),${total}p" "$f" | jq -r "$render" 2>/dev/null || true
+          n=$total
+        fi
+        if [ -s "${f%.jsonl}.json" ] || ! run_is_live "$run"; then
+          total=$(wc -l < "$f" | tr -d ' ')
+          if [ "$total" -gt "$n" ]; then sed -n "$((n + 1)),${total}p" "$f" | jq -r "$render" 2>/dev/null || true; fi
+          break
+        fi
+        sleep 1
+      done
+      shown="$shown $f"
+    done
+    run_is_live "$run" || break
+    sleep 2
+  done
+}
+
+run_is_live() { # run dir
+  local pid
+  [ "$(jq -r '.status // ""' "$1/run.json" 2>/dev/null)" = running ] || return 1
+  pid=$(jq -r '.pid // ""' "$1/run.json" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
 cmd_status() {
@@ -709,20 +1254,79 @@ cmd_status() {
     gh api -X GET "repos/{owner}/{repo}/issues" -f labels="$l" -f state=open -f per_page=50 \
       -q '.[] | "  \(if .pull_request then "PR" else "  " end) #\(.number)  \(.title)"'
   done < <(all_labels)
-  echo "== recent runs ($(runs_today) today, cap $TASKS_PER_DAY)"
+  echo "== recent runs ($(runs_today) today, cap $TASKS_PER_DAY · \$$(cost_today | jq -r '. * 100 | round / 100') spent today${MAX_USD_PER_DAY:+, cap \$$MAX_USD_PER_DAY})"
   for d in $(ls -1d "$RUNS_DIR"/20* 2>/dev/null | tail -10); do
-    printf '  %s  %s\n' "$(basename "$d")" "$(cat "$d/outcome" 2>/dev/null || echo '(running, or crashed)')"
+    printf '  %s  %s\n' "$(basename "$d")" "$(run_status "$d")"
   done
   if [ -f "$LOCK_DIR/pid" ]; then echo "== a loop is running (pid $(cat "$LOCK_DIR/pid"))"; fi
 }
 
-cmd=${1:-}
-[ $# -gt 0 ] && shift
-case "$cmd" in
-  once) cmd_once "$@" ;;
-  run) cmd_run "$@" ;;
-  init) cmd_init ;;
-  status) cmd_status ;;
-  logs) cmd_logs "$@" ;;
-  *) sed -n '2,33p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
-esac
+# Worktrees are kept after a hand-back so you can look at what the agent did.
+# This removes the ones untouched for GC_DAYS, except one a run is using now.
+cmd_gc() {
+  local days=$GC_DAYS dry=0 wt busy="" removed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) days=${2:?--days needs a number}; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  if [ -d "$RUNS_DIR" ]; then
+    busy=$({ cat "$RUNS_DIR"/20*/run.json 2>/dev/null || true; } \
+      | jq -r 'select(.status == "running") | .worktree // empty')
+  fi
+  if [ -d "$WORKTREE_ROOT" ]; then
+    while IFS= read -r wt; do
+      if grep -qxF -- "$wt" <<<"$busy"; then log "in use, kept: $wt"; continue; fi
+      if [ "$dry" = 1 ]; then echo "would remove: $wt"
+      else git -C "$ROOT" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"; echo "removed: $wt"; fi
+      removed=$((removed + 1))
+    done < <(find "$WORKTREE_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +"$days")
+  fi
+  if [ "$dry" = 0 ]; then git -C "$ROOT" worktree prune; fi
+  log "$removed worktree(s) older than $days days$([ "$dry" = 1 ] && echo ' (dry run)')"
+}
+
+cmd_ui() {
+  local port=$UI_PORT
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port=${2:?--port needs a number}; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  command -v python3 >/dev/null || die "the dashboard needs python3"
+  mkdir -p "$RUNS_DIR"
+  AGENT_LOOP_RUNS="$RUNS_DIR" AGENT_LOOP_ROOT="$ROOT" AGENT_LOOP_PORT="$port" \
+  AGENT_LOOP_LABELS="$(all_labels | jq -R . | jq -sc .)" AGENT_LOOP_BRANCH_PREFIX="$BRANCH_PREFIX" \
+  AGENT_LOOP_TASKS_PER_DAY="$TASKS_PER_DAY" AGENT_LOOP_MAX_USD_PER_DAY="$MAX_USD_PER_DAY" \
+  AGENT_LOOP_LOCK="$LOCK_DIR/pid" \
+    exec python3 -I "$ENGINE_DIR/ui/serve.py"
+}
+
+main() {
+  local conf=""
+  if [ "${1:-}" = --config ]; then conf=${2:?--config needs a directory}; shift 2; fi
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    once | run | init | status | logs | gc | ui) ;;
+    *) sed -n '2,43p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  esac
+  load_config "$conf"
+  trap on_exit EXIT
+  trap 'exit 130' INT TERM
+  case "$cmd" in
+    once) cmd_once "$@" ;;
+    run) cmd_run "$@" ;;
+    init) cmd_init ;;
+    status) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    gc) cmd_gc "$@" ;;
+    ui) cmd_ui "$@" ;;
+  esac
+}
+
+# Sourced by the tests for its functions; run as a command otherwise.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

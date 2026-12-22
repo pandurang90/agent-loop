@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2010 # file names here are ours
+# Stand-in for gh in agent-loop's tests. State lives in $FAKE_GH:
+#   repo-labels      the labels the repo has, one per line
+#   issues/N.json    what `gh issue view N --json ...` prints
+#   calls.log        every call, one per line
+#   labels.log       "N -label" / "N +label" for each relabel
+#   comments/N.K.md  each comment posted on issue or PR N
+#   prs/K.md, prs/K.draft   each PR created, and whether it was a draft
+set -euo pipefail
+d=${FAKE_GH:?}
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$1" in
+  auth) exit 0 ;;
+  label) [ "$2" = list ] && cat "$d/repo-labels"; exit 0 ;;
+  issue)
+    case "$2" in
+      view) cat "$d/issues/$3.json" ;;
+      list) echo '[]' ;;
+    esac ;;
+  pr)
+    case "$2" in
+      list)   # with --head: no open PR, so -q prints nothing; with --state all: prs.json
+        case " $* " in *" --state all "*) cat "$d/prs.json" 2>/dev/null || echo '[]' ;; esac ;;
+      create)
+        shift 2
+        body="" draft=0
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --body-file) body=$2; shift 2 ;;
+            --draft) draft=1; shift ;;
+            *) shift ;;
+          esac
+        done
+        mkdir -p "$d/prs"
+        n=$(( $(ls "$d/prs" | grep -c '\.md$' || true) + 100 ))
+        cp "$body" "$d/prs/$n.md"
+        [ "$draft" = 1 ] && touch "$d/prs/$n.draft"
+        echo "https://github.com/o/r/pull/$n" ;;
+      merge) exit 0 ;;
+    esac ;;
+  api)
+    shift
+    method=POST
+    if [ "$1" = -X ]; then method=$2; shift 2; fi
+    path=$1; shift
+    if [ "$method" = GET ]; then cat "$d/open-issues.json" 2>/dev/null || echo '[]'; exit 0; fi
+    n=$(printf '%s' "$path" | sed -E 's#.*/issues/([0-9]+).*#\1#')
+    case "$path" in
+      */labels/*)
+        label=$(printf '%s' "${path##*/}" | sed 's/%3A/:/g')
+        echo "$n -$label" >> "$d/labels.log" ;;
+      */labels)
+        label=${2#labels[]=}
+        echo "$n +$label" >> "$d/labels.log" ;;
+      */comments)
+        mkdir -p "$d/comments"
+        k=$(ls "$d/comments" | grep -c "^$n\." || true)
+        printf '%s' "${2#body=}" > "$d/comments/$n.$k.md" ;;
+    esac ;;
+esac

@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": { "type": "string", "enum": ["approve", "changes", "block"] },
+    "summary": { "type": "string" },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "criterion": { "type": "string" },
+          "met": { "type": "boolean" },
+          "note": { "type": "string" }
+        },
+        "required": ["criterion", "met"]
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": { "type": "string", "enum": ["must_fix", "should_fix", "nit"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "body": { "type": "string" }
+        },
+        "required": ["severity", "body"]
+      }
+    }
+  },
+  "required": ["verdict", "summary", "criteria", "findings"]
+}

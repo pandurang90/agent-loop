@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-loop</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --surface-2: #f3f3f3;
+    --ink: #191919; --ink-2: #666666; --hair: #e7e7e7; --axis: #c2c2c2;
+    --ring: rgba(11,11,11,0.10);
+    --s1: #257de0; --s2: #f47230; --s3: #00b894;
+    --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+    --running: #257de0;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --surface-2: #222222;
+      --ink: #efefef; --ink-2: #9c9c9c; --hair: #303030; --axis: #474747;
+      --ring: rgba(255,255,255,0.10);
+      --s1: #338ced; --s2: #e76624; --s3: #00a888; --running: #338ced;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: inherit; }
+  header { display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+           padding: 14px 24px; border-bottom: 1px solid var(--hair); background: var(--surface); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header h1 span { color: var(--ink-2); font-weight: 400; }
+  .meta { display: flex; gap: 18px; color: var(--ink-2); flex-wrap: wrap; }
+  .meta b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+  main { padding: 20px 24px 48px; display: grid; gap: 20px; max-width: 1500px; margin: 0 auto; }
+  .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px; min-width: 0; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; display: flex; align-items: baseline; gap: 8px; }
+  .card h2 small { color: var(--ink-2); font-weight: 400; }
+  .split { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr); gap: 20px; align-items: start; }
+  @media (max-width: 1000px) { .split { grid-template-columns: 1fr; } }
+  .stack { display: grid; gap: 20px; min-width: 0; }
+
+  /* the pipeline board */
+  .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .col { background: var(--surface-2); border-radius: 8px; padding: 8px; min-height: 64px; }
+  .col h3 { font-size: 12px; font-weight: 600; margin: 2px 4px 8px; color: var(--ink-2);
+            display: flex; justify-content: space-between; gap: 8px; }
+  .item { display: block; background: var(--surface); border: 1px solid var(--ring); border-radius: 6px;
+          padding: 6px 8px; margin-bottom: 6px; text-decoration: none; font-size: 13px; }
+  .item:hover { border-color: var(--axis); }
+  .item .num { color: var(--ink-2); font-variant-numeric: tabular-nums; margin-right: 4px; }
+  .item .live { display: block; margin-top: 3px; font-size: 12px; color: var(--ink-2); }
+  .empty { color: var(--ink-2); font-size: 12px; padding: 4px; }
+
+  /* status: icon + label, never colour alone */
+  .status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .status i { font-style: normal; display: inline-grid; place-items: center; width: 15px; height: 15px;
+              border-radius: 50%; font-size: 10px; font-weight: 700; color: #fff; }
+  .st-good i { background: var(--good); }
+  .st-warning i { background: var(--warning); color: #0b0b0b; }
+  .st-serious i { background: var(--serious); }
+  .st-critical i { background: var(--critical); }
+  .st-running i { background: var(--running); animation: pulse 1.6s ease-in-out infinite; }
+  .st-neutral i { background: var(--axis); }
+  @keyframes pulse { 50% { opacity: .45; } }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; font-weight: 500; color: var(--ink-2); padding: 6px 8px; border-bottom: 1px solid var(--hair); white-space: nowrap; }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tbody tr.click { cursor: pointer; }
+  tbody tr.click:hover, tbody tr.sel { background: var(--surface-2); }
+  .muted { color: var(--ink-2); }
+  .title { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #rev .title { max-width: 210px; }
+  .scroll { overflow: auto; max-height: 520px; }
+
+  /* chart */
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin-bottom: 6px; flex-wrap: wrap; align-items: center; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend .sw { width: 10px; height: 10px; border-radius: 2px; }
+  .legend button { margin-left: auto; }
+  svg text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .seg { cursor: default; }
+  .seg:hover, .seg:focus { opacity: .8; outline: none; }
+  #tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--ring);
+         border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12);
+         display: none; z-index: 10; }
+  #tip b { font-size: 13px; }
+  #tip .k { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 5px; }
+  button { font: inherit; font-size: 12px; background: var(--surface-2); color: var(--ink);
+           border: 1px solid var(--ring); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+  button:hover { border-color: var(--axis); }
+  button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: var(--surface-2); border-radius: 8px; padding: 10px; }
+  .kpi div { font-size: 20px; font-weight: 600; }
+  .kpi span { font-size: 12px; color: var(--ink-2); }
+
+  /* run detail */
+  #detail { display: none; }
+  #detail.open { display: block; }
+  .dhead { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin-bottom: 12px; }
+  .dhead h2 { margin: 0; }
+  .dhead .close { margin-left: auto; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  pre { font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; margin: 0;
+        background: var(--surface-2); border-radius: 6px; padding: 10px; max-height: 360px; overflow: auto; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  #log { font: 12px/1.5 var(--mono); background: var(--surface-2); border-radius: 6px; padding: 10px;
+         height: 460px; overflow: auto; }
+  #log .t { white-space: pre-wrap; margin: 6px 0; font-family: system-ui, -apple-system, sans-serif; font-size: 13px; }
+  #log details { margin: 2px 0; }
+  #log summary { cursor: pointer; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #log .err { color: var(--critical); }
+  #log .end { margin-top: 8px; font-weight: 600; }
+  h4 { font-size: 12px; font-weight: 600; color: var(--ink-2); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .03em; }
+  .banner { background: var(--surface-2); border-left: 3px solid var(--serious); padding: 8px 12px; border-radius: 4px; color: var(--ink-2); }
+</style>
+</head>
+<body>
+<header>
+  <h1>agent-loop <span id="repo"></span></h1>
+  <div class="meta">
+    <span id="loop"></span>
+    <span>Runs today <b id="runs-today">–</b></span>
+    <span>Spent today <b id="cost-today">–</b></span>
+    <span id="sync"></span>
+  </div>
+</header>
+
+<main>
+  <div id="gh-error" class="banner" hidden></div>
+
+  <section class="card">
+    <h2>Pipeline <small>open issues and PRs by label · from GitHub, every minute</small></h2>
+    <div class="board" id="board"></div>
+  </section>
+
+  <section class="card" id="detail" aria-live="polite"></section>
+
+  <div class="split">
+    <section class="card">
+      <h2>Runs <small id="runs-count"></small></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Started</th><th>Task</th><th>Status</th><th>Review</th><th class="n">Cost</th><th class="n">Time</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table></div>
+    </section>
+
+    <div class="stack">
+      <section class="card">
+        <h2>Cost by role <small>last 14 days</small></h2>
+        <div class="legend" id="cost-legend"></div>
+        <div id="cost-chart"></div>
+        <div id="cost-table" hidden></div>
+      </section>
+
+      <section class="card">
+        <h2>Reviewer <small>its verdicts, next to what happened to the PR</small></h2>
+        <div class="kpis" id="rev-kpis"></div>
+        <div class="scroll" style="max-height: 300px"><table>
+          <thead><tr><th>PR</th><th>Reviewer</th><th>PR now</th></tr></thead>
+          <tbody id="rev"></tbody>
+        </table></div>
+      </section>
+    </div>
+  </div>
+</main>
+<div id="tip" role="tooltip"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const ROLES = [
+  { key: "implementer", name: "Implementer", color: "var(--s1)" },
+  { key: "reviewer", name: "Reviewer", color: "var(--s2)" },
+  { key: "moderator", name: "Moderator", color: "var(--s3)" },
+];
+const COLUMN_NAMES = {
+  "agent:proposed": "Proposed", "agent:planned": "Planned", "agent:ready": "Ready",
+  "agent:working": "Working", "agent:pr-open": "PR open", "agent:revise": "Revise",
+  "agent:needs-human": "Needs you", "agent:auto-merge": null,
+};
+const STATUS = {
+  running: ["running", "●", "Running"], stale: ["serious", "!", "Stopped"],
+  pr_opened: ["good", "✓", "PR opened"], revised: ["good", "✓", "Revised"],
+  planned: ["good", "✓", "Planned"], local_done: ["good", "✓", "Done (local)"],
+  needs_info: ["warning", "?", "Needs info"], handed_back: ["critical", "✕", "Handed back"],
+  failed: ["critical", "✕", "Failed"], legacy: ["neutral", "·", "Finished"], unknown: ["neutral", "·", "Unknown"],
+};
+const REVIEW = {
+  approved: ["good", "✓", "Approved"], unresolved: ["warning", "!", "Unresolved"],
+  blocked: ["critical", "✕", "Blocked"], unavailable: ["serious", "!", "Didn't finish"],
+  off: ["neutral", "–", "Off"],
+};
+
+let STATE = null, SELECTED = null, LOG = null;
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) n.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return n;
+}
+function badge(map, key) {
+  const [tone, icon, label] = map[key] || ["neutral", "·", key || "–"];
+  return el("span", { class: "status st-" + tone }, el("i", { "aria-hidden": "true" }, icon), label);
+}
+const money = (x) => "$" + (Number(x) || 0).toFixed(2);
+const dur = (s) => { s = Math.max(0, Math.round(s)); return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + (s % 60) + "s" : Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m"; };
+const day = (iso) => (iso || "").slice(0, 10);
+function when(iso) {
+  if (!iso) return "–";
+  const d = new Date(iso.endsWith("Z") ? iso : iso + "Z");
+  if (isNaN(d)) return iso;
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function runSecs(r) {
+  const a = Date.parse(r.started_at), b = r.status === "running" ? Date.now() : Date.parse(r.updated_at);
+  return isNaN(a) || isNaN(b) ? null : (b - a) / 1000;
+}
+function taskLabel(r) {
+  const k = { issue: "Issue", pr: "PR", triage: "Triage" }[r.kind] || r.kind;
+  return k + " #" + (r.number ?? "?");
+}
+function localDay(iso) {
+  const d = new Date(iso); if (isNaN(d)) return day(iso);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
+// ---- header ----
+function renderHeader(s) {
+  $("repo").textContent = "· " + s.repo;
+  const loop = $("loop"); loop.replaceChildren(s.loop.alive
+    ? badge({ x: ["running", "●", "Loop running · pid " + s.loop.pid] }, "x")
+    : badge({ x: ["neutral", "○", "Loop not running"] }, "x"));
+  const today = localDay(new Date().toISOString());
+  const todays = s.runs.filter((r) => r.started_at && localDay(r.started_at) === today || r.id.startsWith(today));
+  $("runs-today").textContent = todays.length + (s.caps.tasks_per_day ? " / " + s.caps.tasks_per_day : "");
+  $("cost-today").textContent = money(todays.reduce((a, r) => a + (r.cost_usd || 0), 0)) + (s.caps.max_usd_per_day ? " / " + money(s.caps.max_usd_per_day) : "");
+  const g = s.github;
+  $("sync").textContent = g.fetched_at ? "GitHub synced " + new Date(g.fetched_at * 1000).toLocaleTimeString() : "";
+  const ge = $("gh-error");
+  ge.hidden = !g.error; ge.textContent = g.error ? "GitHub: " + g.error + " — showing local runs only." : "";
+}
+
+// ---- board ----
+function renderBoard(s) {
+  const live = {};
+  for (const r of s.runs) if (r.status === "running") live[r.number] = r;
+  const board = $("board"); board.replaceChildren();
+  for (const label of s.labels) {
+    const name = COLUMN_NAMES[label] === undefined ? label : COLUMN_NAMES[label];
+    if (name === null) continue;
+    const items = (s.github.queue || {})[label] || [];
+    const col = el("div", { class: "col" }, el("h3", {}, name, el("span", {}, items.length || "")));
+    if (!items.length) col.append(el("div", { class: "empty" }, "—"));
+    for (const it of items) {
+      const r = label === "agent:working" ? live[it.number] : null;
+      col.append(el("a", { class: "item", href: it.url, target: "_blank", rel: "noopener" },
+        el("span", { class: "num" }, (it.is_pr ? "PR " : "#") + it.number), it.title,
+        r ? el("span", { class: "live" }, "● " + r.step) : null));
+    }
+    board.append(col);
+  }
+}
+
+// ---- runs ----
+function renderRuns(s) {
+  const body = $("runs"); body.replaceChildren();
+  const runs = s.runs.slice().reverse();
+  $("runs-count").textContent = runs.length + " recorded";
+  for (const r of runs.slice(0, 150)) {
+    const secs = runSecs(r);
+    const status = el("td", {}, badge(STATUS, r.status));
+    if (r.status === "running") status.append(el("div", { class: "muted" }, r.step));
+    body.append(el("tr", { class: "click" + (r.id === SELECTED ? " sel" : ""), tabindex: 0,
+        onclick: () => select(r.id), onkeydown: (e) => { if (e.key === "Enter") select(r.id); } },
+      el("td", { class: "muted" }, when(r.started_at)),
+      el("td", {}, el("div", {}, taskLabel(r)), el("div", { class: "muted title", title: r.title }, r.title || r.outcome || "")),
+      status,
+      el("td", {}, r.review && r.review.outcome ? badge(REVIEW, r.review.outcome) : el("span", { class: "muted" }, "–")),
+      el("td", { class: "n" }, money(r.cost_usd)),
+      el("td", { class: "n muted" }, secs == null ? "–" : dur(secs))));
+  }
+  if (!runs.length) body.append(el("tr", {}, el("td", { colspan: 6, class: "muted" }, "No runs yet.")));
+}
+
+// ---- cost chart: stacked bars by role, 14 days ----
+let SHOW_TABLE = false;
+function costData(s) {
+  const days = [];
+  for (let i = 13; i >= 0; i--) { const d = new Date(); d.setDate(d.getDate() - i); days.push(localDay(d.toISOString())); }
+  const rows = days.map((d) => ({ day: d, implementer: 0, reviewer: 0, moderator: 0 }));
+  const idx = Object.fromEntries(days.map((d, i) => [d, i]));
+  for (const r of s.runs) for (const role of r.roles || []) {
+    const d = localDay(role.finished_at || r.started_at); if (!(d in idx)) continue;
+    if (role.role in rows[idx[d]]) rows[idx[d]][role.role] += role.cost_usd || 0;
+  }
+  return rows;
+}
+function renderCost(s) {
+  const rows = costData(s);
+  const lg = $("cost-legend"); lg.replaceChildren(
+    ...ROLES.map((r) => el("span", {}, el("span", { class: "sw", style: "background:" + r.color }), r.name)),
+    el("button", { "aria-pressed": String(SHOW_TABLE), onclick: () => { SHOW_TABLE = !SHOW_TABLE; renderCost(STATE); } }, "Table"));
+  $("cost-chart").hidden = SHOW_TABLE; $("cost-table").hidden = !SHOW_TABLE;
+  if (SHOW_TABLE) {
+    $("cost-table").replaceChildren(el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "Day"), ...ROLES.map((r) => el("th", { class: "n" }, r.name)), el("th", { class: "n" }, "Total"))),
+      el("tbody", {}, rows.slice().reverse().map((row) => el("tr", {}, el("td", {}, row.day),
+        ...ROLES.map((r) => el("td", { class: "n" }, money(row[r.key]))),
+        el("td", { class: "n" }, money(ROLES.reduce((a, r) => a + row[r.key], 0))))))));
+    return;
+  }
+  const W = 440, H = 190, L = 40, B = 22, T = 8, R = 4;
+  const max = Math.max(0.01, ...rows.map((row) => ROLES.reduce((a, r) => a + row[r.key], 0)));
+  const step = niceStep(max / 4), top = Math.ceil(max / step) * step;
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const bw = (W - L - R) / rows.length, barW = Math.min(18, bw * 0.62);
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", "100%");
+  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "Cost per day by role, last 14 days");
+  const add = (tag, a, text) => { const n = document.createElementNS(ns, tag); for (const k in a) n.setAttribute(k, a[k]); if (text != null) n.textContent = text; svg.append(n); return n; };
+  for (let v = 0; v <= top + 1e-9; v += step) {
+    add("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: v === 0 ? "var(--axis)" : "var(--hair)", "stroke-width": 1 });
+    add("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, "$" + (step < 1 ? v.toFixed(2) : v.toFixed(0)));
+  }
+  rows.forEach((row, i) => {
+    const x = L + i * bw + (bw - barW) / 2;
+    if ((rows.length - 1 - i) % 2 === 0)
+      add("text", { x: x + barW / 2, y: H - 6, "text-anchor": "middle" }, row.day.slice(5).replace("-", "/"));
+    let base = 0;
+    const present = ROLES.filter((r) => row[r.key] > 0);
+    present.forEach((r, j) => {
+      const v = row[r.key], y0 = y(base), y1 = y(base + v);
+      const h = Math.max(0, y0 - y1 - (j > 0 ? 2 : 0));  // 2px surface gap between segments
+      const isTop = j === present.length - 1, rad = isTop ? Math.min(4, h, barW / 2) : 0;
+      const p = add("path", { d: roundTop(x, y1, barW, h, rad), fill: r.color, class: "seg", tabindex: 0 });
+      const show = (e) => tip(e, row.day, r, v, row);
+      p.addEventListener("pointermove", show); p.addEventListener("focus", show);
+      p.addEventListener("pointerleave", hideTip); p.addEventListener("blur", hideTip);
+      base += v;
+    });
+  });
+  $("cost-chart").replaceChildren(svg);
+}
+function roundTop(x, y, w, h, r) {
+  return `M${x},${y + h} V${y + r} Q${x},${y} ${x + r},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h} Z`;
+}
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+function tip(e, d, role, v, row) {
+  const t = $("tip");
+  t.replaceChildren(el("div", {}, el("b", {}, money(v)), " ", el("span", { class: "muted" }, role.name)),
+    el("div", { class: "muted" }, d + " · day total " + money(ROLES.reduce((a, r) => a + row[r.key], 0))));
+  const rect = e.target.getBoundingClientRect ? e.target.getBoundingClientRect() : null;
+  const x = e.clientX || (rect && rect.right) || 0, y = e.clientY || (rect && rect.top) || 0;
+  t.style.display = "block"; t.style.left = Math.min(x + 12, innerWidth - 200) + "px"; t.style.top = (y + 12) + "px";
+}
+function hideTip() { $("tip").style.display = "none"; }
+
+// ---- reviewer quality ----
+function renderReviewer(s) {
+  const prs = Object.fromEntries((s.github.prs || []).map((p) => [p.url, p]));
+  const revisions = {};
+  for (const r of s.runs) if (r.kind === "pr") revisions[r.number] = (revisions[r.number] || 0) + 1;
+  const reviewed = s.runs.filter((r) => r.review && r.review.outcome && r.review.outcome !== "off" && r.kind === "issue").reverse();
+  let approved = 0, approvedClean = 0, approvedClosed = 0;
+  const body = $("rev"); body.replaceChildren();
+  for (const r of reviewed) {
+    const pr = prs[r.pr_url], num = r.pr_url ? Number(r.pr_url.split("/").pop()) : null;
+    const state = pr ? (pr.state === "OPEN" && pr.isDraft ? "DRAFT" : pr.state) : (r.pr_url ? "?" : "no PR");
+    const revs = num ? revisions[num] || 0 : 0;
+    if (r.review.outcome === "approved" && pr) {
+      approved++;
+      if (pr.state === "MERGED" && revs === 0) approvedClean++;
+      if (pr.state === "CLOSED") approvedClosed++;
+    }
+    const prState = { MERGED: ["good", "✓", "Merged"], CLOSED: ["critical", "✕", "Closed"], OPEN: ["running", "●", "Open"], DRAFT: ["neutral", "·", "Draft"] }[state];
+    body.append(el("tr", { class: "click", onclick: () => select(r.id) },
+      el("td", {}, r.pr_url ? el("a", { href: r.pr_url, target: "_blank", rel: "noopener", onclick: (e) => e.stopPropagation() }, "#" + num) : "–",
+        el("div", { class: "muted title" }, r.title)),
+      el("td", {}, badge(REVIEW, r.review.outcome),
+        el("div", { class: "muted" }, (r.review.rounds || []).length + ((r.review.rounds || []).length === 1 ? " round" : " rounds"))),
+      el("td", {}, prState ? badge({ x: prState }, "x") : el("span", { class: "muted" }, state),
+        revs ? el("div", { class: "muted", title: "Times you labelled it agent:revise" }, "revised " + revs + "×") : null)));
+  }
+  if (!reviewed.length) body.append(el("tr", {}, el("td", { colspan: 3, class: "muted" }, "No reviewed runs yet.")));
+  const pct = (a, b) => b ? Math.round(100 * a / b) + "%" : "–";
+  $("rev-kpis").replaceChildren(
+    el("div", { class: "kpi" }, el("div", {}, reviewed.length), el("span", {}, "changes reviewed")),
+    el("div", { class: "kpi" }, el("div", {}, pct(approvedClean, approved)), el("span", {}, "approved → merged with no revision")),
+    el("div", { class: "kpi" }, el("div", {}, pct(approvedClosed, approved)), el("span", {}, "approved → you closed it")));
+}
+
+// ---- run detail + live log ----
+async function select(id) {
+  SELECTED = id;
+  history.replaceState(null, "", "#run=" + encodeURIComponent(id));
+  if (STATE) renderRuns(STATE);
+  const res = await fetch("/api/runs/" + encodeURIComponent(id));
+  if (!res.ok) return;
+  const d = await res.json();
+  if (SELECTED !== id) return;
+  renderDetail(d);
+}
+function renderDetail(d) {
+  const r = d.run, box = $("detail");
+  box.classList.add("open");
+  const secs = runSecs(r);
+  const parts = [el("div", { class: "dhead" },
+    el("h2", {}, taskLabel(r) + " · " + (r.title || "")), badge(STATUS, r.status),
+    el("span", { class: "muted" }, money(r.cost_usd) + " · " + (r.turns || 0) + " turns · " + (secs == null ? "" : dur(secs))),
+    r.pr_url ? el("a", { href: r.pr_url, target: "_blank", rel: "noopener" }, "Open PR") : null,
+    el("button", { class: "close", onclick: () => { SELECTED = null; LOG = null; box.classList.remove("open"); history.replaceState(null, "", location.pathname); renderRuns(STATE); } }, "Close"))];
+  if (r.reason) parts.push(el("h4", {}, "Why it was handed back"), el("pre", {}, r.reason));
+
+  const left = el("div", {});
+  left.append(el("h4", {}, "Role runs"), el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "Run"), el("th", {}, "Model"), el("th", { class: "n" }, "Turns"), el("th", { class: "n" }, "Cost"), el("th", { class: "n" }, "Time"), el("th", {}, "Result"))),
+    el("tbody", {}, (r.roles || []).map((x) => el("tr", {}, el("td", {}, x.label), el("td", { class: "muted" }, x.model),
+      el("td", { class: "n" }, x.turns), el("td", { class: "n" }, money(x.cost_usd)), el("td", { class: "n" }, dur(x.secs)),
+      el("td", { class: x.exit ? "" : "muted" }, x.exit ? "exit " + x.exit + " " + (x.subtype || "") : x.subtype || "ok"))),
+      r.status === "running" && r.role ? el("tr", {}, el("td", {}, r.step), el("td", { class: "muted" }, "–"),
+        el("td", { class: "n muted" }, "–"), el("td", { class: "n muted" }, "–"), el("td", { class: "n muted" }, "–"),
+        el("td", {}, badge(STATUS, "running"))) : null)));
+  (d.reviews || []).forEach((rv, i) => {
+    if (!rv) return;
+    left.append(el("h4", {}, "Review " + (i + 1) + " · " + rv.verdict), el("div", {}, rv.summary));
+    const items = [];
+    for (const c of rv.criteria || []) items.push(el("li", {}, (c.met ? "✓ " : "✕ ") + c.criterion + (c.note ? " — " + c.note : "")));
+    for (const f of rv.findings || []) items.push(el("li", {}, el("b", {}, f.severity), (f.file ? " " + f.file + (f.line ? ":" + f.line : "") : "") + ": " + f.body));
+    if (items.length) left.append(el("ul", {}, items));
+  });
+  for (const fn of ["plan.md", "pr.md", "review.md", "verify.log", "task.md"]) {
+    if (d.files[fn]) left.append(el("details", {}, el("summary", {}, fn), el("pre", {}, d.files[fn])));
+  }
+
+  const right = el("div", {});
+  right.append(el("h4", {}, "Agent log"));
+  const tabs = el("div", { class: "tabs" });
+  const logBox = el("div", { id: "log" });
+  right.append(tabs, logBox);
+  box.replaceChildren(...parts, el("div", { class: "grid2" }, left, right));
+
+  const labels = d.logs || [];
+  const open = (label) => {
+    for (const b of tabs.children) b.setAttribute("aria-pressed", String(b.dataset.l === label));
+    startLog(r.id, label, logBox);
+  };
+  for (const l of labels) { const b = el("button", { onclick: () => open(l) }, l); b.dataset.l = l; tabs.append(b); }
+  if (labels.length) open(labels[labels.length - 1]); else logBox.textContent = "No agent log yet.";
+}
+
+function startLog(id, label, box) {
+  const me = { id, label, offset: 0, stop: false };
+  LOG = me; box.replaceChildren();
+  const pump = async () => {
+    if (LOG !== me) return;
+    const res = await fetch(`/api/runs/${encodeURIComponent(id)}/log/${encodeURIComponent(label)}?offset=${me.offset}`).catch(() => null);
+    if (!res || !res.ok || LOG !== me) return;
+    const c = await res.json();
+    const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    for (const line of c.text.split("\n")) if (line.trim()) renderEvent(box, line);
+    me.offset = c.next;
+    if (stick) box.scrollTop = box.scrollHeight;
+    if (c.next < c.size) return pump();
+    if (!c.done) setTimeout(pump, 1500);
+    else if (STATE) { const run = STATE.runs.find((x) => x.id === id); if (run && run.status === "running") setTimeout(() => { if (LOG === me && SELECTED === id) select(id); }, 3000); }
+  };
+  pump();
+}
+function renderEvent(box, line) {
+  let ev; try { ev = JSON.parse(line); } catch { return; }
+  if (ev.type === "assistant") {
+    for (const c of (ev.message && ev.message.content) || []) {
+      if (c.type === "text" && c.text.trim()) box.append(el("div", { class: "t" }, c.text));
+      else if (c.type === "tool_use") {
+        const i = c.input || {};
+        const brief = String(i.command || i.file_path || i.pattern || i.path || i.description || "").slice(0, 200);
+        box.append(el("details", {}, el("summary", {}, "🔧 " + c.name + "  " + brief), el("pre", {}, JSON.stringify(i, null, 2))));
+      }
+    }
+  } else if (ev.type === "user") {
+    for (const c of (ev.message && ev.message.content) || []) {
+      if (c && c.type === "tool_result" && c.is_error) {
+        box.append(el("div", { class: "err" }, "⚠ " + (typeof c.content === "string" ? c.content : JSON.stringify(c.content)).slice(0, 400)));
+      }
+    }
+  } else if (ev.type === "result") {
+    box.append(el("div", { class: "end" }, "🏁 " + ev.subtype + " · " + ev.num_turns + " turns · " + money(ev.total_cost_usd)));
+  }
+}
+
+// ---- polling ----
+async function refresh() {
+  try {
+    const res = await fetch("/api/state");
+    if (!res.ok) throw new Error(res.status);
+    STATE = await res.json();
+    renderHeader(STATE); renderBoard(STATE); renderRuns(STATE); renderCost(STATE); renderReviewer(STATE);
+  } catch (e) {
+    $("sync").textContent = "Dashboard server unreachable";
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+if (location.hash.startsWith("#run=")) select(decodeURIComponent(location.hash.slice(5)));
+</script>
+</body>
+</html>

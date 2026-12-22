@@ -1,0 +1,24 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs the scripts under its bash 3.2, which is what most users have.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning agent-loop test/run.sh test/fakes/* examples/*/*.sh
+      - name: dashboard server compiles
+        run: python3 -m py_compile ui/serve.py ui/demo.py
+      - name: tests
+        run: test/run.sh

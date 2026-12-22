@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for coreutils timeout: drop the duration and run the command.
+shift
+exec "$@"
