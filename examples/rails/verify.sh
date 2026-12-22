@@ -54,7 +54,7 @@ if [ -n "$rb" ]; then
   bin/rubocop --force-exclusion $rb
 fi
 
-if git log --format=%B "$BASE_REF"..HEAD | grep -qiE 'co-authored-by:.*(claude|anthropic)|generated with .*claude'; then
+if grep -qiE 'co-authored-by:.*(claude|anthropic)|generated with .*claude' < <(git log --format=%B "$BASE_REF"..HEAD); then
   echo "A commit message carries AI attribution. Delete this check if you want it."
   exit 1
 fi

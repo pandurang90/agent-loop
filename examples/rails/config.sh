@@ -1,3 +1,4 @@
+# shellcheck shell=bash disable=SC2034 # sourced by agent-loop, which reads these
 # agent-loop settings for a Rails app. The agent-loop script sources this file,
 # and every default is listed at the top of that script. Copy this directory
 # somewhere outside the repo, such as ~/.config/agent-loop/myapp, edit it, and run:
@@ -11,6 +12,16 @@ TASK_TIMEOUT_MIN=45
 TASKS_PER_DAY=8
 
 ALLOWED_TOOLS+=("Bash(bin/rails test:*)" "Bash(bin/rubocop:*)")
+
+# The reviewer reads the diff against the issue's acceptance criteria. Let it
+# run single test files to check a claim; a stronger model is worth it here.
+REVIEWER_TOOLS+=("Bash(bin/rails test:*)")
+# REVIEWER_MODEL=opus
+MAX_REVIEW_ROUNDS=1
+MAX_USD_PER_DAY=40
+
+# A desktop notification when something needs you, or a PR is up.
+notify_hook() { osascript -e "display notification \"$2\" with title \"$1\"" ; }
 
 # If your architecture notes live in .claude/ (rules, CLAUDE.md alongside
 # them), the agent can only update them through the staging handoff.
