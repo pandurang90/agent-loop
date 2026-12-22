@@ -37,19 +37,81 @@ read-only dashboard you can run alongside it:
 
 ## Requirements
 
-- macOS or Linux, with bash 3.2 or newer (macOS's own bash is fine)
-- [Claude Code](https://claude.com/claude-code), recent enough for
-  `claude -p --json-schema` and `--max-budget-usd` (tested with 2.1.350), logged in
-- [`gh`](https://cli.github.com), logged in to an account that can label,
-  comment and open PRs on the repo
-- `git`, `jq`, and `timeout` (on macOS: `brew install coreutils`, which
-  provides `gtimeout`)
-- `python3` (3.9 or newer), only for the dashboard
+**On your machine**
 
-Running the agents costs API usage. Each role has a budget per run, and you
-can cap the total per day (see *Limits* below).
+| Tool | Why | Check |
+| --- | --- | --- |
+| macOS or Linux, bash 3.2+ | the loop is a bash script (macOS's own bash is fine) | `bash --version` |
+| [Claude Code](https://claude.com/claude-code) | runs the agents; needs `claude -p --json-schema` and `--max-budget-usd` (tested with 2.1.350) | `claude --version` |
+| [GitHub CLI](https://cli.github.com) (`gh`) | reads issues, labels, comments, opens PRs | `gh --version` |
+| `git` 2.31+ | worktrees, one per task | `git --version` |
+| `jq` | reads the agents' JSON and GitHub's | `jq --version` |
+| `timeout` (GNU coreutils) | the per-role wall-clock limit; on macOS it's installed as `gtimeout` | `timeout --version` or `gtimeout --version` |
+| `python3` 3.9+ | only for the dashboard (`agent-loop ui`) | `python3 --version` |
+
+**On GitHub**
+
+- A repository with issues enabled, and a local clone of it whose `origin`
+  remote points at it. The loop branches from `main` (set `BASE_BRANCH` if
+  yours differs).
+- A `gh` login with write access to that repository, so it can push
+  branches, label, comment and open PRs. `gh auth login` with the default
+  `repo` scope is enough.
+- Recommended: branch protection on `main` with your CI required, so even an
+  auto-merged PR has to pass CI.
+
+**An account that can run Claude Code headless**: a Claude subscription
+or an Anthropic API key. Running the agents uses that account's usage. Each
+role has a budget per run, and you can cap the total per day (see *Limits*
+below).
+
+### Install
+
+macOS, with [Homebrew](https://brew.sh):
+
+```bash
+brew install gh jq coreutils git
+curl -fsSL https://claude.ai/install.sh | bash     # Claude Code; see its docs for other ways
+```
+
+Debian or Ubuntu:
+
+```bash
+sudo apt install git jq coreutils python3
+# gh: follow https://github.com/cli/cli/blob/trunk/docs/install_linux.md
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+Then log in to both, once:
+
+```bash
+claude            # follow the login prompt, then /exit (or set ANTHROPIC_API_KEY)
+gh auth login     # GitHub.com, HTTPS or SSH, log in with a browser
+```
+
+And get agent-loop itself. Run it from the clone, or link it onto your
+`PATH` (it follows the link to find its prompts and dashboard):
+
+```bash
+git clone https://github.com/pandurang90/agent-loop.git
+cd agent-loop
+mkdir -p ~/.local/bin && ln -s "$PWD/agent-loop" ~/.local/bin/agent-loop   # optional; ~/.local/bin must be on PATH
+```
+
+Check everything is in place:
+
+```bash
+for c in git gh jq claude; do command -v "$c" >/dev/null && echo "ok   $c" || echo "MISSING $c"; done
+command -v timeout >/dev/null || command -v gtimeout >/dev/null && echo "ok   timeout" || echo "MISSING timeout"
+gh auth status && claude --version
+```
+
+`agent-loop` runs the same checks itself before every task, and stops with
+a message saying what's missing.
 
 ## Quick start
+
+From the agent-loop clone:
 
 ```bash
 # 1. A config directory for your project, kept outside the repo

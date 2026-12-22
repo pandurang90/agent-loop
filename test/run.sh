@@ -301,6 +301,15 @@ STAGED_PATHS=(.claude/rules/)"
   check "prompt has the plan" contains "$T/out.log" PLAN-FROM-ALICE
   check "prompt lacks the planted plan" lacks "$T/out.log" PLAN-FROM-MALLORY
 
+  echo " · run through a symlink on PATH, it still finds its prompts"
+  world
+  issue 14 agent:ready
+  mkdir -p "$T/bin/rel"
+  ln -s "$ENGINE/agent-loop" "$T/bin/rel/agent-loop"
+  ln -s rel/agent-loop "$T/bin/agent-loop"   # a relative link to a link
+  PATH="$ENGINE/test/fakes:$PATH" "$T/bin/agent-loop" --config "$CONF" once --issue 14 --dry-run > "$T/out.log" 2>&1
+  check "prompt has the implementer's instructions" contains "$T/out.log" "You are working unattended"
+
   echo " · empty ALLOWED_AUTHORS refuses to run"
   world "ALLOWED_AUTHORS=''"
   issue 13 agent:ready

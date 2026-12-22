@@ -43,8 +43,16 @@
 # finished; 1 handed back or failed; 3 nothing to do.
 set -euo pipefail
 
-ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SELF="$ENGINE_DIR/$(basename "${BASH_SOURCE[0]}")"
+# Follow symlinks to the real script, so a link on PATH still finds prompts/,
+# schemas/ and ui/ beside it. (No readlink -f on older macOS.)
+_self=${BASH_SOURCE[0]}
+while [ -L "$_self" ]; do
+  _link=$(readlink "$_self")
+  case "$_link" in /*) _self=$_link ;; *) _self="$(dirname "$_self")/$_link" ;; esac
+done
+ENGINE_DIR=$(cd "$(dirname "$_self")" && pwd)
+SELF="$ENGINE_DIR/$(basename "$_self")"
+unset _self _link
 PR_BODY_FILE=".agent-loop-pr.md"
 STAGE_DIR=".agent-loop-staged"
 PLAN_MARKER="<!-- agent-loop:plan -->"
